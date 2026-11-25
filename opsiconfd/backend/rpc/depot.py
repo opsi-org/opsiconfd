@@ -17,6 +17,8 @@ import os
 import random
 import re
 import shutil
+import subprocess
+import tempfile
 import uuid
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -43,6 +45,9 @@ from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from opsicommon.package import signing as package_signing
 
 from opsiconfd import __version__, contextvar_client_session
 
@@ -52,6 +57,15 @@ from opsiconfd.config import BOOT_DIR, DEPOT_DIR, PACKAGE_SCRIPT_TIMEOUT, PRODUC
 from opsiconfd.logging import logger
 from opsiconfd.redis import decode_redis_result, redis_client, redis_lock
 from opsiconfd.utils import get_disk_usage, get_file_md5sum
+
+# OTW16 package signing trust config: a uib-shipped anchor+revocation list (updated via
+# package updates) merged with an optional admin-managed local override.
+SIGNING_TRUST_SHIPPED = Path("/usr/share/opsiconfd/signing-trust/trust.toml")
+SIGNING_TRUST_LOCAL = Path("/etc/opsi/signing-trust/trust.toml")
+# Phase 1/2 of workflow/pending/opsi-package-signing.md: the server-held Signing CA material
+# (root+intermediate), encrypted at rest via systemd-creds. Root key is not used here at all -
+# only the intermediate signs incoming CSRs, so the root stays untouched day to day.
+SIGNING_CA_DIR = Path("/etc/opsi/signing")
 
 if TYPE_CHECKING:
 	from types import TracebackType
@@ -297,6 +311,36 @@ class RPCDepotserverMixin(Protocol):
 	@rpc_method
 	def depot_getHostRSAPublicKey(self: BackendProtocol) -> str:
 		return Path(self.ssh_rsa_public_key_file).read_text(encoding="utf-8")
+
+	@rpc_method
+	def depot_requestPackageSigningCertificate(self: BackendProtocol, csr_pem: str) -> str:
+		"""
+		Self-issuing CSR flow (Phase 2.3): caller submits a PEM-encoded CSR for their own
+		EC P-256 keypair (the private key never leaves the caller). Any authenticated admin
+		may request one - same auth as opsi-cli's existing login, no separate mechanism.
+		Returns a PEM chain: issued signer cert first, then the signing intermediate cert.
+		"""
+		session = contextvar_client_session.get()
+		if not session or not session.is_admin:
+			raise BackendPermissionDeniedError("Only an opsi admin may request a package-signing certificate")
+
+		csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+		intermediate_cert = x509.load_pem_x509_certificate(SIGNING_CA_DIR.joinpath("intermediate-cert.pem").read_bytes())
+		intermediate_key_cred = SIGNING_CA_DIR.joinpath("intermediate-key.pem.cred")
+		# opsiconfd drops root privileges early and serves RPCs as its own unprivileged user
+		# (os.getuid() here is that user, e.g. "opsiconfd") - the credential was encrypted
+		# scoped to that same UID (--uid=), not root-only, so it can actually be decrypted here.
+		key_pem = subprocess.run(
+			["systemd-creds", "decrypt", f"--uid={os.getuid()}", "--name=opsi-signing-intermediate-key", str(intermediate_key_cred), "-"],
+			check=True, capture_output=True,
+		).stdout
+		intermediate_key = serialization.load_pem_private_key(key_pem, password=None)
+		issued_cert = package_signing.issue_cert_from_csr(csr, intermediate_cert, intermediate_key, purpose="opsi-package")
+		logger.notice("Issued package-signing certificate for %r, requested by %r", csr.subject, session.username)
+		return (
+			issued_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+			+ intermediate_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+		)
 
 	@rpc_method
 	def depot_getMD5Sum(self: BackendProtocol, filename: str, forceCalculation: bool = False) -> str:
@@ -844,6 +888,26 @@ class DepotserverPackageManager:
 				raise BackendIOError(f"Package file '{filename}' does not exist or can not be accessed.")
 			if not os.access(filename, os.R_OK):
 				raise BackendIOError(f"Read access denied for package file '{filename}'")
+
+			# OTW16 staging requirement: copy the package into a directory writable only by
+			# the opsi service before verifying it, then verify and extract that same staged
+			# copy (never the original path again) - so it can't be swapped out between the
+			# verification check below and extraction further down in get_opsi_package().
+			staging_dir = tempfile.mkdtemp(dir=str(temp_dir) if temp_dir else TMP_DIR)
+			staged_filename = str(Path(staging_dir) / Path(filename).name)
+			shutil.copy2(filename, staged_filename)
+			os.chmod(staged_filename, 0o600)
+
+			trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
+			verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
+			if not verification.valid:
+				if trust_store.mode == "enforce":
+					raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
+				if trust_store.mode == "warn":
+					logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
+			elif verification.signed_by:
+				logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
+			filename = staged_filename
 
 			try:
 				with get_opsi_package(filename, temp_dir, force_product_id) as (opsi_package, tmp_unpack_dir):

@@ -28,6 +28,8 @@ from pathlib import Path
 from socket import AF_INET, IPPROTO_UDP, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, socket
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from opsi.exception import (
 	BackendBadValueError,
 	BackendError,
@@ -45,8 +47,6 @@ from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
 from opsicommon.package import signing as package_signing
 
 from opsiconfd import __version__, contextvar_client_session

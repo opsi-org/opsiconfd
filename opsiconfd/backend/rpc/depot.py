@@ -47,7 +47,15 @@ from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
-from opsicommon.package import signing as package_signing
+
+# python-opsi's published release doesn't carry opsi.opsi.package.signing yet (it ships ahead
+# of that release) - importing it must not crash opsiconfd's startup, since this module is
+# loaded unconditionally via backend/rpc/main.py. depot_requestPackageSigningCertificate and
+# the install-time verification step both check for None and degrade instead of crashing.
+try:
+	from opsi.opsi.package import signing as package_signing
+except ImportError:
+	package_signing = None  # type: ignore[assignment]
 
 from opsiconfd import __version__, contextvar_client_session
 
@@ -323,6 +331,10 @@ class RPCDepotserverMixin(Protocol):
 		session = contextvar_client_session.get()
 		if not session or not session.is_admin:
 			raise BackendPermissionDeniedError("Only an opsi admin may request a package-signing certificate")
+		if package_signing is None:
+			raise BackendUnaccomplishableError(
+				"python-opsi with OTW16 package-signing support is not installed - this feature is not available yet."
+			)
 
 		csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
 		intermediate_cert = x509.load_pem_x509_certificate(SIGNING_CA_DIR.joinpath("intermediate-cert.pem").read_bytes())
@@ -898,15 +910,18 @@ class DepotserverPackageManager:
 			shutil.copy2(filename, staged_filename)
 			os.chmod(staged_filename, 0o600)
 
-			trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
-			verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
-			if not verification.valid:
-				if trust_store.mode == "enforce":
-					raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
-				if trust_store.mode == "warn":
-					logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
-			elif verification.signed_by:
-				logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
+			if package_signing is None:
+				logger.debug("python-opsi with OTW16 package-signing support is not installed, skipping signature verification")
+			else:
+				trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
+				verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
+				if not verification.valid:
+					if trust_store.mode == "enforce":
+						raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
+					if trust_store.mode == "warn":
+						logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
+				elif verification.signed_by:
+					logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
 			filename = staged_filename
 
 			try:

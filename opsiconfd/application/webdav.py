@@ -26,15 +26,8 @@ from wsgidav.fs_dav_provider import FileResource, FilesystemProvider, FolderReso
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from opsiconfd import __version__
-from opsiconfd.config import (
-	DEPOT_DIR,
-	PRODUCT_BOOT_DIR,
-	PUBLIC_DIR,
-	REPOSITORY_DIR,
-	WORKBENCH_DIR,
-	config,
-	get_depotserver_id,
-)
+from opsiconfd.auth.shares import AccessMode, Share, get_share, get_shares, is_access_allowed
+from opsiconfd.config import config, get_depotserver_id
 from opsiconfd.logging import logger
 
 # Not using WSGIMiddleware because of high memory usage on file transfers.
@@ -220,11 +213,20 @@ class VirtualRootFilesystemCollection(DAVCollection):
 		DAVCollection.__init__(self, "/", environ)
 		self.provider: VirtualRootFilesystemProvider = provider  # ty: ignore[incompatible-mutable-override]
 
+	def _is_readable(self, name: str) -> bool:
+		"""Check if the caller may read the share. A missing session is treated like an unauthenticated caller."""
+		share = get_share(name)
+		if not share:
+			return False
+		session = (self.environ.get("asgi.scope") or {}).get("session")
+		return is_access_allowed(share, AccessMode.READ, session)
+
 	def get_member_names(self) -> list[str]:
-		return [name.lstrip("/") for name in self.provider.provider_mapping]
+		names = (name.lstrip("/") for name in self.provider.provider_mapping)
+		return [name for name in names if self._is_readable(name)]
 
 	def get_member(self, name: str) -> FolderResource | None:
-		if not (provider := self.provider.get_share_provider(name)):
+		if not (provider := self.provider.get_share_provider(name)) or not self._is_readable(name):
 			return None
 		resource = FolderResource(f"/{name}", self.environ, provider.root_folder_path)
 		resource.name = name
@@ -326,42 +328,33 @@ def webdav_setup(app: FastAPI) -> None:
 		logger.warning("%s, WebDAV disabled.", err)
 		return
 
-	# name, path, ignore_case, read_only
-	shares: list[tuple[str, str, bool, bool]] = [
-		("repository", REPOSITORY_DIR, False, False),
-		("depot", DEPOT_DIR, True, False),
-		("boot", PRODUCT_BOOT_DIR, False, False),
-		("workbench", WORKBENCH_DIR, False, False),
-	]
-	if "public-folder" not in config.disabled_features:
-		shares.append(("public", PUBLIC_DIR, False, True))
-
-	filesystems: dict[str, dict[str, Any]] = {}
-	for name, path, ignore_case, read_only in shares:
+	filesystems: dict[str, Share] = {}
+	for share in get_shares():
+		name, path = share.name, share.directory
 		try:
 			logger.info("Running on depot server %r, exporting %s directory %r", depot_id, name, path)
 			if not os.path.isdir(path):
 				raise RuntimeError(f"Cannot add webdav content '{name}': directory '{path}' does not exist.")
 			# Write access is not needed for read-only shares
-			access = os.R_OK | os.X_OK if read_only else os.R_OK | os.W_OK | os.X_OK
+			access = os.R_OK | os.X_OK if share.read_only else os.R_OK | os.W_OK | os.X_OK
 			if not os.access(path, access):
 				raise RuntimeError(f"Cannot add webdav content '{name}': permissions on directory '{path}' not sufficient.")
 
-			filesystems[name] = {"path": path, "ignore_case": ignore_case, "read_only": read_only}
+			filesystems[name] = share
 		except Exception as exc:
 			logger.error(exc, exc_info=True)
 
 	def create_provider(name: str) -> OpsiconfdFilesystemProvider:
 		"""Create a new provider for the share."""
-		conf = filesystems[name]
+		share = filesystems[name]
 		return OpsiconfdFilesystemProvider(
-			conf["path"], readonly=conf["read_only"], fs_opts={"follow_symlinks": True, "ignore_case": conf["ignore_case"]}
+			share.directory, readonly=share.read_only, fs_opts={"follow_symlinks": True, "ignore_case": share.ignore_case}
 		)
 
-	for name in filesystems:
-		# CORS only for the public (anonymous, read-only) share
+	for name, share in filesystems.items():
+		# CORS only for shares readable without authentication
 		app_config = _get_app_config(
-			mount_path=f"/{name}", provider_mapping={"/": create_provider(name)}, allow_origin="*" if name == "public" else None
+			mount_path=f"/{name}", provider_mapping={"/": create_provider(name)}, allow_origin="*" if share.anonymous_read else None
 		)
 		app.mount(f"/{name}", WSGIMiddleware(WsgiDAVApp(app_config)))
 

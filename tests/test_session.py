@@ -10,7 +10,10 @@ session tests
 import time
 import uuid
 from asyncio import sleep
+from typing import Any, cast
 
+import pytest
+from fastapi import FastAPI
 from opsi.opsi.service.model.object import (
 	AuditLog,
 	AuditLogAuthentication,
@@ -23,7 +26,7 @@ from starlette.datastructures import Headers
 from opsiconfd.application import app
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.redis import async_redis_client
-from opsiconfd.session import OPSISession, SessionManager, SessionMiddleware
+from opsiconfd.session import OPSISession, SessionManager, SessionMiddleware, add_public_paths
 from opsiconfd.utils import asyncio_create_task
 
 from .utils import (  # noqa: F401
@@ -37,6 +40,26 @@ from .utils import (  # noqa: F401
 	get_config,
 	test_client,
 )
+
+
+def test_add_public_paths_registers_paths_idempotently() -> None:
+	app = FastAPI()
+	public_paths = ["/existing"]
+	app.add_middleware(cast(Any, SessionMiddleware), public_path=public_paths)
+
+	add_public_paths(app, ("/addons/example/app", "/addons/example/api"))
+	add_public_paths(app, ("/addons/example/app",))
+
+	assert public_paths == ["/existing", "/addons/example/app", "/addons/example/api"]
+
+
+def test_add_public_paths_rejects_root_and_missing_middleware() -> None:
+	with pytest.raises(ValueError, match="non-root absolute"):
+		add_public_paths(FastAPI(), ("/",))
+
+	app = FastAPI()
+	with pytest.raises(RuntimeError, match="SessionMiddleware"):
+		add_public_paths(app, ("/addons/example/app",))
 
 
 def test_session_serialize() -> None:

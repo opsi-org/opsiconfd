@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from opsi.opsi.service.model.object import ProductIcon
 
-from tests.utils import UnprotectedBackend, backend, clean_mysql  # noqa: F401
+from tests.utils import UnprotectedBackend, backend, clean_mysql, make_png  # noqa: F401
 
 TESTDIR = Path("tests/data/workbench/test_dir")
 TESTFILE = TESTDIR / "testfile"
@@ -152,3 +153,71 @@ def test_depot_installPackage_boot_dir(
 		backend.depot_uninstallPackage("netboot_boot")
 		assert not (depot_path / "netboot_boot").exists()
 		assert not (boot_path / "netboot_boot").exists()
+
+
+def test_depot_installPackage_icon(
+	backend: UnprotectedBackend,  # noqa: F811
+	tmp_path: Path,
+) -> None:
+	workbench_path = tmp_path / "workbench"
+	depot_path = tmp_path / "depot"
+	depot_path.mkdir()
+	package_dir = workbench_path / "icon_package"
+	(package_dir / "OPSI").mkdir(parents=True)
+	(package_dir / "CLIENT_DATA").mkdir()
+	(package_dir / "CLIENT_DATA" / "test.file").write_bytes(b"opsi")
+	shutil.copy(CONTROLFILE, package_dir / "OPSI")
+	icon_file = package_dir / "OPSI" / "icon.png"
+
+	def install(icon: bytes | None) -> None:
+		icon_file.unlink(missing_ok=True)
+		if icon is not None:
+			icon_file.write_bytes(icon)
+		backend.workbench_installPackage("icon_package")
+
+	def get_icons(product_id: str = "localboot_new") -> list[ProductIcon]:
+		return backend.productIcon_getObjects(productId=product_id)
+
+	png1 = make_png(256, shade=1)
+	png2 = make_png(128, shade=2)
+
+	with (
+		patch("opsiconfd.backend.rpc.depot.WORKBENCH_DIR", str(workbench_path)),
+		patch("opsiconfd.backend.rpc.depot.DEPOT_DIR", str(depot_path)),
+	):
+		install(png1)
+		icons = get_icons()
+		assert [icon.getIdent() for icon in icons] == ["localboot_new;42.0;1337;default;image/png"]
+		assert icons[0].getRawData() == png1
+
+		# An unchanged icon is not written again
+		with patch.object(backend, "productIcon_createObjects", wraps=backend.productIcon_createObjects) as create_icons:
+			install(png1)
+		create_icons.assert_not_called()
+		assert [icon.getRawData() for icon in get_icons()] == [png1]
+
+		install(png2)
+		assert [icon.getRawData() for icon in get_icons()] == [png2]
+
+		# Icons that are not part of the package are removed
+		install(None)
+		assert get_icons() == []
+		assert (depot_path / "localboot_new" / "test.file").exists()
+
+		# Packages built by tools without icon support can contain invalid icons, the installation must not fail
+		with patch("opsi.opsi.package._package.get_png_info"):
+			install(b"no png")
+		assert get_icons() == []
+		assert (depot_path / "localboot_new" / "test.file").exists()
+
+		# The config server does not support product icons
+		with patch.object(backend, "get_method_interface", return_value=None):
+			install(png1)
+		assert get_icons() == []
+
+		# Icons follow a forced product id
+		install(png1)
+		package_file = workbench_path / "icon_package" / "localboot_new_42.0-1337.opsi"
+		backend.depot_installPackage(str(package_file), forceProductId="icon_renamed")
+		assert [icon.getIdent() for icon in get_icons("icon_renamed")] == ["icon_renamed;42.0;1337;default;image/png"]
+		assert len(get_icons()) == 1

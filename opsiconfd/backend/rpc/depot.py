@@ -37,7 +37,7 @@ from opsi.exception import (
 )
 from opsi.logging import log_context
 from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
-from opsi.opsi.service.model.object import Product, ProductOnDepot, ProductProperty, ProductPropertyState
+from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
@@ -731,6 +731,41 @@ class DepotserverPackageManager:
 			if delete_products:
 				self.backend.product_deleteObjects(delete_products)
 
+		def update_product_icons(product: Product, product_icons: list[ProductIcon]) -> None:
+			# Icons are optional, a failure must never abort the installation of the package.
+			try:
+				if not self.backend.get_method_interface("productIcon_createObjects"):
+					if product_icons:
+						logger.warning("The config server does not support product icons, ignoring the icon of product %s", product)
+					return
+
+				current_icons = {
+					icon.getIdent(): icon
+					for icon in self.backend.productIcon_getObjects(
+						attributes=["hash"],
+						productId=product.getId(),
+						productVersion=product.getProductVersion(),
+						packageVersion=product.getPackageVersion(),
+					)
+				}
+				new_icons = {icon.getIdent(): icon for icon in product_icons}
+
+				obsolete_icons = [icon for ident, icon in current_icons.items() if ident not in new_icons]
+				if obsolete_icons:
+					logger.info("Deleting icons of product %s that are not part of the package: %s", product, obsolete_icons)
+					self.backend.productIcon_deleteObjects(obsolete_icons)
+
+				changed_icons = [
+					icon
+					for ident, icon in new_icons.items()
+					if ident not in current_icons or current_icons[ident].getHash() != icon.getHash()
+				]
+				if changed_icons:
+					logger.info("Storing icons of product %s: %s", product, changed_icons)
+					self.backend.productIcon_createObjects(changed_icons)
+			except Exception as err:
+				logger.warning("Failed to update the icons of product %s: %s", product, err, exc_info=True)
+
 		def clean_up_product_property_states(
 			product_properties: list[ProductProperty], depot_id: str, product_on_depot: ProductOnDepot
 		) -> None:
@@ -996,6 +1031,9 @@ class DepotserverPackageManager:
 											err,
 										)
 							self.backend.productPropertyState_createObjects(product_property_states)
+
+							logger.info("Updating icons of product %s", product)
+							update_product_icons(product, opsi_package.product_icons)
 
 						logger.debug("Updating installation time of product %r on depot %r", product_id, self._depot_id)
 						self.backend.productOnDepot_updateInstallationTime(

@@ -74,6 +74,7 @@ from .obj_license_pool import RPCLicensePoolMixin
 from .obj_object_to_group import RPCObjectToGroupMixin
 from .obj_product import RPCProductMixin
 from .obj_product_dependency import RPCProductDependencyMixin
+from .obj_product_icon import RPCProductIconMixin
 from .obj_product_on_client import RPCProductOnClientMixin
 from .obj_product_on_depot import RPCProductOnDepotMixin
 from .obj_product_property import RPCProductPropertyMixin
@@ -112,6 +113,7 @@ class Backend(
 	RPCObjectToGroupMixin,
 	RPCProductMixin,
 	RPCProductDependencyMixin,
+	RPCProductIconMixin,
 	RPCProductPropertyMixin,
 	RPCProductPropertyStateMixin,
 	RPCProductOnDepotMixin,

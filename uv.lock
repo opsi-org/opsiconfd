@@ -1234,7 +1234,7 @@ requires-dist = [
     { name = "pysaml2", specifier = ">=7.5.5" },
     { name = "python-magic", specifier = ">=0.4" },
     { name = "python-multipart", specifier = ">=0.0" },
-    { name = "python-opsi", specifier = ">=4.3.35.0" },
+    { name = "python-opsi", specifier = ">=4.3.36.3" },
     { name = "qrcode", specifier = ">=8.0" },
     { name = "redis", specifier = ">=8.1" },
     { name = "rich", specifier = ">=13.0" },
@@ -1296,6 +1296,15 @@ dependencies = [
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/65/25/74fcd42f6a76c7d06ca161c11a2455ddd4f68a76545241f7d3ea3354c6d6/pam-0.2.0-py3-none-any.whl", hash = "sha256:fcec42cee82e164b77fdf70c52117c668645c17d9756b3af66058816a5102401", size = 976, upload-time = "2020-11-11T23:11:01.769Z" },
+]
+
+[[package]]
+name = "passlib"
+version = "1.9.5"
+source = { registry = "https://pypi.uib.gmbh/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/05/0c74404b2e028a949ab89eac270203dc151d3033656b60b2f71db9fea6dd/passlib-1.9.5.tar.gz", hash = "sha256:15d39a9b2044a86f341a2e443170e4e9a6d71fe0266fe28b91032a8ca723f8aa", size = 652472, upload-time = "2026-11-23T02:02:49.037Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/2a/6e5e198b3e33c25746e60bd83cc2703bd24ff77a9afb7224dfb09cce54e2/passlib-1.9.5-py3-none-any.whl", hash = "sha256:c9dac9b4c56322a2b386f8d7d5d2f5056a20ed21c491a7ff24f0b2747f57c28e", size = 307281, upload-time = "2026-11-23T02:02:47.45Z" },
 ]
 
 [[package]]
@@ -1748,7 +1757,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.35.1"
+version = "4.3.36.3"
 source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1757,7 +1766,6 @@ dependencies = [
     { name = "blake3" },
     { name = "colorlog" },
     { name = "configupdater" },
-    { name = "crypt-r", marker = "sys_platform == 'linux'" },
     { name = "cryptography" },
     { name = "distro" },
     { name = "dnspython" },
@@ -1768,6 +1776,7 @@ dependencies = [
     { name = "msgspec", marker = "sys_platform != 'win32'" },
     { name = "netifaces-plus" },
     { name = "packaging" },
+    { name = "passlib" },
     { name = "pexpect", marker = "sys_platform != 'win32'" },
     { name = "psutil" },
     { name = "ptyprocess" },
@@ -1784,9 +1793,9 @@ dependencies = [
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.35.1.tar.gz", hash = "sha256:5c40e50689b45eb8967b8c9a3b45f7a77cd8dd2d8f9553a4d903465524104367" }
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.36.3.tar.gz", hash = "sha256:326cb43d01f015e4754b1dfed561aa89c1f8b72fca6647b89d87d166d7569b89" }
 wheels = [
-    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.35.1-py3-none-any.whl", hash = "sha256:e7efc73110c5e37b7629ae5b59e5405343fd0216eda6e66a645fab6bb44af517" },
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.36.3-py3-none-any.whl", hash = "sha256:806729c0fd032688a0a30141463dd6b83d59039c0cdff55b3d5366c9d19fdc19" },
 ]
 
 [[package]]

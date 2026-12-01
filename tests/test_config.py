@@ -445,6 +445,18 @@ def test_disabled_features(test_client: OpsiconfdTestClient) -> None:  # noqa: F
 		assert res.status_code == 404
 
 
+@pytest.mark.parametrize(
+	"args, expected",
+	[
+		(["setup", "--set-depot-user-password"], True),
+		(["setup", "--set-depot-user-password", "secret123"], "secret123"),
+	],
+)
+def test_set_depot_user_password_arg(args: list[str], expected: bool | str) -> None:
+	with get_config(args) as conf:
+		assert conf.set_depot_user_password == expected
+
+
 def test_mask_secrets() -> None:
 	conf = {
 		"ssl_server_key_passphrase": "my_passphrase",

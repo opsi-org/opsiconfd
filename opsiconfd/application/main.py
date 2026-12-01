@@ -299,8 +299,6 @@ def setup_app() -> None:
 	]
 	if "status-page" not in config.disabled_features:
 		public_path.append("/status")
-	if "public-folder" not in config.disabled_features:
-		public_path.extend(["/public", "/dav/public"])
 
 	app.add_middleware(SessionMiddleware, public_path=public_path)  # ty: ignore[invalid-argument-type]
 	app.add_middleware(StatisticsMiddleware)  # ty: ignore[invalid-argument-type]

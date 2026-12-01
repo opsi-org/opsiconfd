@@ -11,12 +11,15 @@ import os
 import random
 import re
 import shutil
+from collections.abc import Generator
 from pathlib import Path
 from string import ascii_letters
 from typing import BinaryIO
 from unittest.mock import patch
 
 import pytest
+from opsi.crypt.hash import hash_password
+from opsi.opsi.service.model.object import OpsiClient, User
 from pyzsync import (
 	CaseInsensitiveDict,
 	HTTPPatcher,
@@ -30,7 +33,7 @@ from pyzsync import (
 from wsgidav.dav_error import DAVError
 
 from opsiconfd.application.webdav import OpsiconfdFilesystemProvider, webdav_setup
-from opsiconfd.config import get_depotserver_id
+from opsiconfd.config import DEPOT_DIR, PRODUCT_BOOT_DIR, PUBLIC_DIR, REPOSITORY_DIR, WORKBENCH_DIR, get_depotserver_id
 
 from .utils import (  # noqa: F401
 	ADMIN_PASS,
@@ -42,6 +45,8 @@ from .utils import (  # noqa: F401
 	clean_mysql,
 	clean_redis,
 	config,
+	get_config,
+	get_opsi_config,
 	test_client,
 )
 
@@ -153,28 +158,29 @@ def test_client_permission(test_client: OpsiconfdTestClient) -> None:  # noqa: F
 	size = 1024
 	data = ("".join(random.choice(ascii_letters) for i in range(size))).encode("ascii")
 	headers = {"Content-Type": "binary/octet-stream", "Content-Length": str(size)}
-	for path in ("workbench", "repository", "depot", "boot"):
-		url = f"/{path}/test_file_client.bin"
+	for prefix in ("", "/dav"):
+		for path in ("workbench", "repository", "depot", "boot"):
+			url = f"{prefix}/{path}/test_file_client.bin"
 
-		res = test_client.put(url=url, content=data, headers=headers, auth=(ADMIN_USER, ADMIN_PASS))
-		assert res.status_code in (201, 204)
-		test_client.reset_cookies()
+			res = test_client.put(url=url, content=data, headers=headers, auth=(ADMIN_USER, ADMIN_PASS))
+			assert res.status_code in (201, 204)
+			test_client.reset_cookies()
 
-		res = test_client.put(url=url, auth=(client_id, client_key))
-		assert res.status_code == 401
+			res = test_client.put(url=url, auth=(client_id, client_key))
+			assert res.status_code == 401
 
-		res = test_client.get(url=url, auth=(client_id, client_key))
-		assert res.status_code == 200 if path in ("depot", "boot") else 401
+			res = test_client.get(url=url, auth=(client_id, client_key))
+			assert res.status_code == (200 if path in ("depot", "boot") else 401)
 
-		res = test_client.delete(url=url, auth=(client_id, client_key))
-		assert res.status_code == 401
-		test_client.reset_cookies()
+			res = test_client.delete(url=url, auth=(client_id, client_key))
+			assert res.status_code == 401
+			test_client.reset_cookies()
 
-		res = test_client.delete(url=url, auth=(ADMIN_USER, ADMIN_PASS))
-		assert res.status_code == 204
+			res = test_client.delete(url=url, auth=(ADMIN_USER, ADMIN_PASS))
+			assert res.status_code == 204
 
-		test_client.post(url="/admin/unblock-all")
-		test_client.reset_cookies()
+			test_client.post(url="/admin/unblock-all")
+			test_client.reset_cookies()
 
 	rpc = {"id": 1, "method": "host_delete", "params": [client_id]}
 	res = test_client.post("/rpc", json=rpc, auth=(ADMIN_USER, ADMIN_PASS))
@@ -336,7 +342,7 @@ def test_webdav_setup_exception(backend: UnprotectedBackend) -> None:  # noqa: F
 	repo_url = host.getRepositoryLocalUrl()
 	depot_url = host.getDepotLocalUrl()
 	workbench_url = host.getWorkbenchLocalUrl()
-	with patch("opsiconfd.application.webdav.PUBLIC_DIR", "/file/not/found"):
+	with patch("opsiconfd.auth.shares.PUBLIC_DIR", "/file/not/found"):
 		try:
 			host.setRepositoryLocalUrl("file:///not/found")
 			host.setDepotLocalUrl("file:///not/found")
@@ -432,3 +438,236 @@ def test_webdav_range_requests(
 			assert body == data[start : end + 1]
 	finally:
 		test_file.unlink()
+
+
+SHARE_NAMES = ("repository", "depot", "boot", "workbench", "public")
+SHARE_DIRS = {
+	"repository": REPOSITORY_DIR,
+	"depot": DEPOT_DIR,
+	"boot": PRODUCT_BOOT_DIR,
+	"workbench": WORKBENCH_DIR,
+	"public": PUBLIC_DIR,
+}
+SHARE_URL_FORMATS = ("/{share}", "/dav/{share}", "/dav/{SHARE}")
+WEBDAV_TEST_FILE = "pytest-webdav-access.txt"
+WEBDAV_TEST_PASSWORD = "securepassword"
+FILE_ADMIN_GROUP = "opsi-file-admin-group"
+FILE_READ_SHARES = {"depot", "boot", "public"}
+# User -> shares that may be read
+READ_ALLOWED = {
+	"agent": FILE_READ_SHARES,
+	"client": FILE_READ_SHARES,
+	"admin": set(SHARE_NAMES),
+	"admin_read_only": set(SHARE_NAMES),
+	"admin_no_file_admin": set(SHARE_NAMES),
+	"read_only": {"public"},
+	"other": {"public"},
+}
+# User -> shares that may be written
+WRITE_ALLOWED = {
+	"admin": {"repository", "depot", "boot", "workbench"},
+	"admin_no_file_admin": {"repository", "workbench"},
+}
+
+
+@pytest.fixture
+def share_files() -> Generator[str]:
+	paths = [Path(directory) / WEBDAV_TEST_FILE for directory in SHARE_DIRS.values()]
+	for path in paths:
+		path.write_text("test")
+	try:
+		yield WEBDAV_TEST_FILE
+	finally:
+		for path in paths:
+			path.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def webdav_users(backend: UnprotectedBackend) -> Generator[dict[str, tuple[str, str]]]:  # noqa: F811
+	user_groups = {
+		"agent": ["{agent}"],
+		"admin": ["{admingroup}", FILE_ADMIN_GROUP],
+		"admin_read_only": ["{admingroup}", "{readonly}", FILE_ADMIN_GROUP],
+		"admin_no_file_admin": ["{admingroup}"],
+		"read_only": ["{readonly}"],
+		"other": ["other-group"],
+	}
+	backend.user_createObjects(
+		[User(id=f"dav_{name}", passwordHash=hash_password(WEBDAV_TEST_PASSWORD), groups=groups) for name, groups in user_groups.items()]
+	)
+	client = OpsiClient(id="webdavaccess.uib.local", opsiHostKey="af521906af3c4666bed30a1774639ff8")
+	assert client.opsiHostKey
+	backend.host_createObjects([client])
+	credentials = {name: (f"dav_{name}", WEBDAV_TEST_PASSWORD) for name in user_groups}
+	credentials["client"] = (client.id, client.opsiHostKey)
+	with (
+		get_opsi_config(
+			[
+				{"category": "groups", "config": "admingroup", "value": "opsi-admin-group"},
+				{"category": "groups", "config": "readonly", "value": "opsi-readonly-group"},
+				{"category": "groups", "config": "fileadmingroup", "value": FILE_ADMIN_GROUP},
+			]
+		),
+		get_config({"disabled_auth_methods": ["pam", "ldap", "saml"], "auth_allowed_groups": []}),
+	):
+		yield credentials
+
+
+def _login_as(test_client: OpsiconfdTestClient, credentials: tuple[str, str] | None) -> None:  # noqa: F811
+	test_client.reset_cookies()
+	test_client.auth = credentials or ("", "")
+
+
+def _share_url(url_format: str, share: str, path: str = "") -> str:
+	return url_format.format(share=share, SHARE=share.upper()) + path
+
+
+def _dav_listing(test_client: OpsiconfdTestClient, headers: dict[str, str] | None = None) -> set[str]:  # noqa: F811
+	res = test_client.request(method="PROPFIND", url="/dav", headers={"Depth": "1", **(headers or {})})
+	assert res.status_code == 207
+	return set(re.findall(r"href>/dav/([^/<]+)/?</", res.text))
+
+
+@pytest.mark.parametrize("user", tuple(READ_ALLOWED))
+def test_webdav_share_access(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+	user: str,
+) -> None:
+	_login_as(test_client, webdav_users[user])
+	put_file = "pytest-webdav-access-put.txt"
+	for share in SHARE_NAMES:
+		for url_format in SHARE_URL_FORMATS:
+			url = _share_url(url_format, share, f"/{share_files}")
+			put_url = _share_url(url_format, share, f"/{put_file}")
+			# Public share is read-only for everybody, the read-only provider answers 403
+			denied = 403 if share == "public" else 401
+
+			res = test_client.get(url)
+			assert res.status_code == (200 if share in READ_ALLOWED[user] else 401), f"GET {url}"
+			if share in READ_ALLOWED[user]:
+				assert res.text == "test"
+
+			if share in WRITE_ALLOWED.get(user, ()):
+				res = test_client.put(put_url, content=b"put")
+				assert res.status_code == 201, f"PUT {put_url}"
+				assert (Path(SHARE_DIRS[share]) / put_file).read_bytes() == b"put"
+				res = test_client.delete(put_url)
+				assert res.status_code == 204, f"DELETE {put_url}"
+				assert not (Path(SHARE_DIRS[share]) / put_file).exists()
+				continue
+
+			res = test_client.put(put_url, content=b"put")
+			assert res.status_code == denied, f"PUT {put_url}"
+			assert not (Path(SHARE_DIRS[share]) / put_file).exists()
+			res = test_client.delete(url)
+			assert res.status_code == denied, f"DELETE {url}"
+			assert (Path(SHARE_DIRS[share]) / share_files).exists()
+
+
+@pytest.mark.parametrize("url_format", SHARE_URL_FORMATS)
+def test_webdav_share_access_not_authenticated(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	share_files: str,
+	url_format: str,
+) -> None:
+	_login_as(test_client, None)
+	for share in SHARE_NAMES:
+		url = _share_url(url_format, share, f"/{share_files}")
+		res = test_client.get(url)
+		assert res.status_code == (200 if share == "public" else 401), f"GET {url}"
+		res = test_client.put(_share_url(url_format, share, "/pytest-webdav-access-put.txt"), content=b"put")
+		assert res.status_code == (403 if share == "public" else 401)
+		assert not (Path(SHARE_DIRS[share]) / "pytest-webdav-access-put.txt").exists()
+
+
+@pytest.mark.parametrize("path", ("/depotx/file", "/dav/depotx/file", "/dav//depot/file", "/dav/unknown/file"))
+def test_webdav_similar_names_not_served(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+	path: str,
+) -> None:
+	_login_as(test_client, webdav_users["client"])
+	res = test_client.get(path)
+	assert res.status_code == 401
+
+
+@pytest.mark.parametrize("url_format", ("/depot/../repository/{f}", "/dav/depot/../repository/{f}"))
+def test_webdav_path_traversal_client(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+	url_format: str,
+) -> None:
+	_login_as(test_client, webdav_users["client"])
+	res = test_client.get(url_format.format(f=share_files))
+	assert res.status_code != 200
+	assert res.text != "test"
+
+
+@pytest.mark.parametrize("method", ("LOCK", "COPY", "MOVE"))
+def test_webdav_client_write_methods_denied(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+	method: str,
+) -> None:
+	_login_as(test_client, webdav_users["client"])
+	headers = {"Destination": f"https://opsiserver:4447/depot/copy-{share_files}"}
+	res = test_client.request(method=method, url=f"/depot/{share_files}", headers=headers)
+	assert res.status_code == 401
+	assert not (Path(DEPOT_DIR) / f"copy-{share_files}").exists()
+	assert (Path(DEPOT_DIR) / share_files).exists()
+
+
+def test_webdav_denied_does_not_reveal_existence(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+) -> None:
+	_login_as(test_client, webdav_users["client"])
+	existing = test_client.get(f"/repository/{share_files}")
+	missing = test_client.get("/repository/does-not-exist.txt")
+	assert existing.status_code == missing.status_code == 401
+
+
+def test_webdav_virtual_root_not_authenticated(test_client: OpsiconfdTestClient) -> None:  # noqa: F811
+	_login_as(test_client, None)
+	res = test_client.request(method="PROPFIND", url="/dav", headers={"Depth": "1"})
+	assert res.status_code == 401
+
+
+@pytest.mark.parametrize("user", tuple(READ_ALLOWED))
+def test_webdav_virtual_root_listing(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	user: str,
+) -> None:
+	_login_as(test_client, webdav_users[user])
+	assert _dav_listing(test_client) == READ_ALLOWED[user]
+
+
+@pytest.mark.parametrize("user", ("client", "agent"))
+def test_webdav_virtual_root_depth_infinity(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+	share_files: str,
+	user: str,
+) -> None:
+	_login_as(test_client, webdav_users[user])
+	res = test_client.request(method="PROPFIND", url="/dav", headers={"Depth": "infinity"})
+	assert res.status_code == 207
+	assert "/dav/depot/" in res.text
+	assert "/dav/repository" not in res.text
+	assert "/dav/workbench" not in res.text
+
+
+def test_webdav_virtual_root_public_folder_disabled(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	webdav_users: dict[str, tuple[str, str]],
+) -> None:
+	_login_as(test_client, webdav_users["admin"])
+	with get_config({"disabled_features": ["public-folder"]}):
+		assert _dav_listing(test_client) == set(SHARE_NAMES) - {"public"}

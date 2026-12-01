@@ -55,6 +55,7 @@ from opsiconfd.application import app as opsiconfd_app
 from opsiconfd.audit_log import audit_authentication_event
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.auth.module import AuthenticationModule
+from opsiconfd.auth.shares import CallerGroup, Share, VirtualRoot, get_access_mode, get_caller_group, is_access_allowed, resolve_share_path
 from opsiconfd.auth.user import create_user_roles
 from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.config import config, opsi_config
@@ -276,14 +277,13 @@ class SessionMiddleware:
 					if path_startswith(path, pub_path):
 						required_access_role = access_role_public
 						break
-			if (
-				required_access_role != ACCESS_ROLE_PUBLIC
-				and path.startswith(("/rpc", "/messagebus", "/file-transfer", "/auth"))
-				or (
-					(path_startswith(path, "/depot") or path_startswith(path, "/boot"))
-					and scope.get("method") in ("GET", "HEAD", "OPTIONS", "PROPFIND")
-				)
-			):
+			if required_access_role != ACCESS_ROLE_PUBLIC and path.startswith(("/rpc", "/messagebus", "/file-transfer", "/auth")):
+				required_access_role = ACCESS_ROLE_AUTHENTICATED
+
+			share = resolve_share_path(path)
+			if isinstance(share, Share):
+				required_access_role = ACCESS_ROLE_PUBLIC if share.anonymous_read else ACCESS_ROLE_AUTHENTICATED
+			elif isinstance(share, VirtualRoot):
 				required_access_role = ACCESS_ROLE_AUTHENTICATED
 			scope["required_access_role"] = required_access_role
 
@@ -346,13 +346,16 @@ class SessionMiddleware:
 
 				await check_admin_network(session.username, scope["client"][0])
 
-				if (
-					not session.host_id
-					# wsgidav matches share names case-insensitive
-					and any(path_startswith(path, prefix, False) for prefix in ("/depot", "/dav/depot", "/boot", "/dav/boot"))
-					and opsi_config.get("groups", "fileadmingroup") not in session.user_groups
-				):
-					raise OpsiServicePermissionError(f"Not a file admin user '{scope['session'].username}'")
+			elif isinstance(share, Share):
+				access_mode = get_access_mode(scope.get("method"), share)
+				if not is_access_allowed(share, access_mode, session):
+					username = session.username if session else ""
+					raise OpsiServicePermissionError(
+						f"No {access_mode} access to share '{share.name}' for user '{username}' {scope.get('method')} {path}"
+					)
+
+				if session and get_caller_group(session) == CallerGroup.ADMIN and not share.anonymous_read:
+					await check_admin_network(session.username, scope["client"][0])
 
 		if started_authenticated and timing["session_handling"] > 1000:
 			logger.warning("Session handling took %0.2fms", timing["session_handling"])
@@ -399,7 +402,8 @@ class SessionMiddleware:
 
 			status_code = err.status_code or status.HTTP_401_UNAUTHORIZED
 			if connection.headers.get("X-Requested-With", "").lower() != "xmlhttprequest":
-				headers = AUTH_HEADERS
+				# Copy, the headers are modified below (session headers)
+				headers = dict(AUTH_HEADERS)
 
 			error = "Authentication error"
 			if isinstance(err, OpsiServicePermissionError):

@@ -477,9 +477,14 @@ def test_audit_hardware_on_host_get_restricted_to_self(filter: dict[str, Any]) -
 	fake_backend = SimpleNamespace(_mysql=con, _audit_hardware_database_config={"COMPUTER_SYSTEM": {"vendor": {"Scope": "g"}}})
 
 	ace = [RPCACE(method_re=re.compile(".*"), type="self", id="client2.opsi.org")]
-	token = contextvar_client_session.set(SimpleNamespace(host_id="client2.opsi.org"))  # type: ignore[arg-type]
+	token = contextvar_client_session.set(SimpleNamespace(host_id="client2.opsi.org"))  # ty: ignore[invalid-argument-type]
 	try:
-		RPCAuditHardwareOnHostMixin._audit_hardware_on_host_get(fake_backend, ace=ace, return_type="dict", filter=dict(filter))  # type: ignore[arg-type]
+		RPCAuditHardwareOnHostMixin._audit_hardware_on_host_get(
+			fake_backend,  # ty: ignore[invalid-argument-type]
+			ace=ace,
+			return_type="dict",
+			filter=dict(filter),
+		)
 	finally:
 		contextvar_client_session.reset(token)
 

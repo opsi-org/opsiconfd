@@ -17,6 +17,12 @@
 		}
 	],
 	"chat.tools.terminal.autoApprove": {
-		"uv": true
+		"uv": true,
+		"openspec": true,
+		"/^openspec instructions specs --change \"agent-self-delete\" --json \\| python3 -c \"import sys,json; d=json\\.load\\(sys\\.stdin\\); print\\(d\\['instruction'\\]\\); print\\(d\\['template'\\]\\); print\\(d\\['resolvedOutputPath'\\]\\)\"; openspec instructions design --change \"agent-self-delete\" --json \\| python3 -c \"import sys,json; d=json\\.load\\(sys\\.stdin\\); print\\(d\\['instruction'\\]\\); print\\(d\\['template'\\]\\)\"$/": {
+			"approve": true,
+			"matchCommandLine": true
+		},
+		"pkill": true
 	}
 }

@@ -142,6 +142,7 @@ def get_config(values: dict[str, Any] | list[str], with_env: bool = False) -> Ge
 	environ = os.environ.copy()
 	conf = _config._config.__dict__.copy()
 	args = _config._args.copy()
+	sub_command = _config._sub_command
 	try:
 		if not with_env:
 			for key in list(os.environ):
@@ -165,6 +166,7 @@ def get_config(values: dict[str, Any] | list[str], with_env: bool = False) -> Ge
 	finally:
 		_config._config.__dict__ = conf
 		_config._args = args
+		_config._sub_command = sub_command
 		from opsiconfd.audit_log import audit_log_event_enabled
 
 		audit_log_event_enabled.cache_clear()

@@ -379,7 +379,6 @@ class Config:
 
 	def _set_args(self, args: list[str] | None = None) -> None:
 		self._args = sys.argv[1:] if args is None else args
-		self._sub_command = None
 
 		action: str | None = None
 		try:
@@ -392,9 +391,8 @@ class Config:
 			self._ex_help = conf.ex_help
 			if self._ex_help and "--help" not in self._args:
 				self._args.append("--help")
-			# Under pytest no "action" argument is registered, the sub command is then the first positional argument
-			action = getattr(conf, "action", None) or (conf.args[0] if args is not None and getattr(conf, "args", None) else None)
-			self._sub_command = action if action in OPSICONFD_SUB_COMMANDS else None
+			self._sub_command = conf.action if conf.action in OPSICONFD_SUB_COMMANDS else None
+			action = conf.action
 			if self._sub_command:
 				self._args.remove(self._sub_command)
 		except BaseException:  # noqa: S110
@@ -2076,7 +2074,7 @@ class Config:
 			),
 		)
 
-		if (self._pytest or self._pyinstaller_scan) and not self._sub_command:
+		if self._pytest or self._pyinstaller_scan:
 			self._parser.add_argument("args", nargs="*")
 			return
 

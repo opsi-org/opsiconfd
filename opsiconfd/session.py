@@ -501,6 +501,22 @@ class SessionMiddleware:
 			await self.handle_request_exception(err, connection, receive, send)
 
 
+def add_public_paths(app: FastAPI, paths: list[str] | tuple[str, ...]) -> None:
+	"""Register addon paths that do not require an opsiconfd user session."""
+	if any(not isinstance(path, str) or not path.startswith("/") or path == "/" for path in paths):
+		raise ValueError("Public paths must be non-root absolute paths")
+
+	middleware_entries = [middleware for middleware in app.user_middleware if middleware.cls is SessionMiddleware]
+	if len(middleware_entries) != 1:
+		raise RuntimeError("Unable to find the opsiconfd SessionMiddleware")
+	public_paths = middleware_entries[0].kwargs.get("public_path")
+	if not isinstance(public_paths, list):
+		raise TypeError("SessionMiddleware public_path must be a list")
+	for path in paths:
+		if path not in public_paths:
+			public_paths.append(path)
+
+
 class SessionManager:
 	def __init__(self, session_check_interval: int = 5, session_store_interval_min: int = 60) -> None:
 		self._session_check_interval = session_check_interval

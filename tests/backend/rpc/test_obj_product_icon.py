@@ -214,12 +214,13 @@ def test_product_icon_acl(
 	backend: UnprotectedBackend,  # noqa: F811
 ) -> None:
 	product = create_icon_product(backend)
-	client = OpsiClient(id="icon-client.opsi.test", opsiHostKey="a1b2c3d4e5f60718293a4b5c6d7e8f90")
+	host_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+	client = OpsiClient(id="icon-client.opsi.test", opsiHostKey=host_key)
 	backend.host_createObjects(client)
 	backend.productIcon_createObjects(icon_for(product, make_png()))
 
 	# Clients may read icons but not change them
-	test_client.auth = (client.id, client.opsiHostKey)
+	test_client.auth = (client.id, host_key)
 	res = test_client.jsonrpc20(method="productIcon_getObjects", params=[["hash"], {"productId": product.id}])
 	assert "error" not in res
 	assert [icon.hash for icon in res["result"]] == [blake3(make_png()).hexdigest()]

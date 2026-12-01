@@ -543,7 +543,8 @@ class Config:
 			pass
 
 		try:
-			if self._config.set_depot_user_password:
+			# Value is True if the option was given without a password (interactive prompt)
+			if isinstance(self._config.set_depot_user_password, str) and self._config.set_depot_user_password:
 				secret_filter.add_secrets(self._config.set_depot_user_password)
 		except AttributeError:
 			pass

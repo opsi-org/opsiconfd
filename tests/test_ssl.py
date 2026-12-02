@@ -20,6 +20,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509 import verification
+from opsi.crypt.ssl import generate_ec_keypair
 from opsi.process import run_command
 from opsi.system.certificate_store._linux import SystemCACertInfo
 
@@ -31,6 +32,7 @@ from opsiconfd.ssl import (
 	SERVER_KEY_DEFAULT_PASSPHRASE,
 	_check_certs_modified,
 	_clear_ca_certs_cache,
+	_require_rsa_key,
 	as_pem,
 	configserver_setup_opsi_ca,
 	create_ca,
@@ -1290,3 +1292,14 @@ def test_setup_server_cert_custom_ca(tmp_path: Path) -> None:
 			),
 		):
 			setup_server_cert()
+
+
+def test_require_rsa_key_accepts_rsa() -> None:
+	key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+	assert _require_rsa_key(key) is key
+
+
+def test_require_rsa_key_rejects_ec() -> None:
+	key = generate_ec_keypair()
+	with pytest.raises(TypeError):
+		_require_rsa_key(key)

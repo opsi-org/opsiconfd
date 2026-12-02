@@ -45,23 +45,13 @@ from opsi.exception import (
 )
 from opsi.logging import log_context
 from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
+from opsi.opsi.package import signing as package_signing
 from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
-
-# python-opsi's published release doesn't carry opsi.opsi.package.signing yet (it ships ahead
-# of that release) - importing it must not crash opsiconfd's startup, since this module is
-# loaded unconditionally via backend/rpc/main.py. The install-time verification step checks
-# for None and degrades instead of crashing. depot_requestPackageSigningCertificate doesn't
-# need this guard: opsi.crypt.ssl (imported above) always exists, even in the old release -
-# only its newer functions are missing there, and this RPC method only uses those.
-try:
-	from opsi.opsi.package import signing as package_signing
-except ImportError:
-	package_signing = None  # type: ignore[assignment]
 
 from opsiconfd import __version__, contextvar_client_session
 
@@ -368,6 +358,7 @@ class RPCDepotserverMixin(Protocol):
 			["systemd-creds", "decrypt", f"--uid={os.getuid()}", "--name=opsi-signing-intermediate-key", str(intermediate_key_cred), "-"],
 			check=True, capture_output=True,
 		).stdout
+		# systemd-creds already encrypts the key at rest; the decrypted PEM itself has no separate passphrase.
 		intermediate_key = serialization.load_pem_private_key(key_pem, password=None)
 		if not isinstance(intermediate_key, EllipticCurvePrivateKey):
 			raise BackendError(f"Signing intermediate key must be ECDSA, got {type(intermediate_key)}")
@@ -723,26 +714,23 @@ class RPCDepotserverMixin(Protocol):
 
 def stage_and_verify_package_signature(filename: str, temp_dir: Path | None) -> str:
 	"""Copies the package to a staged path, verifies its signature, and returns that path."""
-	base_dir = str(temp_dir) if temp_dir else TMP_DIR
-	os.makedirs(base_dir, exist_ok=True)
-	staging_dir = tempfile.mkdtemp(dir=base_dir)
-	staged_filename = str(Path(staging_dir) / Path(filename).name)
-	shutil.copy2(filename, staged_filename)
-	os.chmod(staged_filename, 0o600)
+	base_dir = Path(temp_dir) if temp_dir else Path(TMP_DIR)
+	base_dir.mkdir(parents=True, exist_ok=True)
+	staging_dir = Path(tempfile.mkdtemp(dir=str(base_dir)))
+	staged_path = staging_dir / Path(filename).name
+	shutil.copy2(filename, staged_path)
+	staged_path.chmod(0o600)
 
-	if package_signing is None:
-		logger.debug("python-opsi with OTW16 package-signing support is not installed, skipping signature verification")
-	else:
-		trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
-		verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
-		if not verification.valid:
-			if trust_store.mode == "enforce":
-				raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
-			if trust_store.mode == "warn":
-				logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
-		elif verification.signed_by:
-			logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
-	return staged_filename
+	trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
+	verification = package_signing.verify_package_archive(staged_path, trust_store)
+	if not verification.valid:
+		if trust_store.mode == "enforce":
+			raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
+		if trust_store.mode == "warn":
+			logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
+	elif verification.signed_by:
+		logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
+	return str(staged_path)
 
 
 class DepotserverPackageManager:

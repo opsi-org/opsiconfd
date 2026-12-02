@@ -172,11 +172,3 @@ def test_stage_and_verify_package_signature_warns_but_does_not_raise_in_warn_mod
 	assert Path(staged).exists()
 
 
-def test_stage_and_verify_package_signature_skips_when_package_signing_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-	original = tmp_path / "original.opsi"
-	original.write_bytes(b"any content")
-	monkeypatch.setattr(depot_module, "package_signing", None)
-
-	staged = stage_and_verify_package_signature(str(original), tmp_path)
-
-	assert Path(staged).read_bytes() == original.read_bytes()

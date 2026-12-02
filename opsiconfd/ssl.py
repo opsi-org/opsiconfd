@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509 import verification
 from opsi.crypt.ssl import (
 	as_pem,
@@ -254,6 +254,14 @@ def get_server_cert_info() -> dict[str, Any]:
 	return get_cert_info(load_local_server_cert(), config.ssl_server_cert_renew_days)
 
 
+def _require_rsa_private_key(
+	key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey | None,
+) -> rsa.RSAPrivateKey:
+	if not isinstance(key, rsa.RSAPrivateKey):
+		raise TypeError(f"Not a RSA private key, but {key.__class__.__name__ if key is not None else 'None'}")
+	return key
+
+
 def store_key(key_file: str | Path, passphrase: str, key: rsa.RSAPrivateKey) -> None:
 	"""
 	Save a private key to a file.
@@ -320,11 +328,11 @@ def load_cert(cert_file: Path | str, subject_cn: str | None = None) -> x509.Cert
 	raise RuntimeError(f"Failed to load {repr(subject_cn) if subject_cn else 'cert'} from '{cert_file}': Not found")
 
 
-def store_opsi_ca_key(ca_key: rsa.RSAPrivateKey) -> None:
+def store_opsi_ca_key(ca_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> None:
 	"""
 	Save the OPSI CA key to the configured file.
 	"""
-	store_key(config.ssl_ca_key, config.ssl_ca_key_passphrase, ca_key)
+	store_key(config.ssl_ca_key, config.ssl_ca_key_passphrase, _require_rsa_private_key(ca_key))
 
 
 def load_opsi_ca_key() -> rsa.RSAPrivateKey:
@@ -332,12 +340,12 @@ def load_opsi_ca_key() -> rsa.RSAPrivateKey:
 	Load the OPSI CA key from the configured file.
 	"""
 	try:
-		return read_key_from_file(config.ssl_ca_key, config.ssl_ca_key_passphrase)
+		return _require_rsa_private_key(read_key_from_file(config.ssl_ca_key, config.ssl_ca_key_passphrase))
 	except RuntimeError:
 		if config.ssl_ca_key_passphrase == CA_KEY_DEFAULT_PASSPHRASE:
 			raise
 		# Wrong passphrase, try to load with default passphrase
-		key = read_key_from_file(config.ssl_ca_key, CA_KEY_DEFAULT_PASSPHRASE)
+		key = _require_rsa_private_key(read_key_from_file(config.ssl_ca_key, CA_KEY_DEFAULT_PASSPHRASE))
 		# Store with configured passphrase
 		store_opsi_ca_key(key)
 		return key
@@ -449,11 +457,11 @@ def get_ca_certs_as_pem() -> str:
 	return _get_ca_certs_as_pem()
 
 
-def store_local_server_key(srv_key: rsa.RSAPrivateKey) -> None:
+def store_local_server_key(srv_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> None:
 	"""
 	Save the server private key to the configured file.
 	"""
-	store_key(config.ssl_server_key, config.ssl_server_key_passphrase, srv_key)
+	store_key(config.ssl_server_key, config.ssl_server_key_passphrase, _require_rsa_private_key(srv_key))
 
 
 def load_local_server_key() -> rsa.RSAPrivateKey:
@@ -467,7 +475,7 @@ def load_local_server_key() -> rsa.RSAPrivateKey:
 		passphrases.insert(1, ("default", SERVER_KEY_DEFAULT_PASSPHRASE))
 	for idx, (passphrase_type, passphrase) in enumerate(passphrases):
 		try:
-			key = read_key_from_file(config.ssl_server_key, passphrase)
+			key = _require_rsa_private_key(read_key_from_file(config.ssl_server_key, passphrase))
 			if passphrase_type != "configured":
 				# Store with configured passphrase
 				store_local_server_key(key)
@@ -515,7 +523,7 @@ def create_local_server_cert(renew: bool = True) -> tuple[x509.Certificate, rsa.
 		logger.notice("Renewing server cert")
 		key = load_local_server_key()
 
-	return create_server_cert(
+	server_cert, key = create_server_cert(
 		subject={"CN": get_server_cn(), "OU": f"opsi@{domain}", "emailAddress": f"opsi@{domain}"},
 		valid_days=config.ssl_server_cert_valid_days,
 		ip_addresses=get_ips(),
@@ -524,6 +532,7 @@ def create_local_server_cert(renew: bool = True) -> tuple[x509.Certificate, rsa.
 		ca_cert=ca_cert,
 		key=key,
 	)
+	return server_cert, _require_rsa_private_key(key)
 
 
 def create_letsencrypt_certificate() -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
@@ -539,6 +548,7 @@ def create_letsencrypt_certificate() -> tuple[x509.Certificate, rsa.RSAPrivateKe
 		ip_addresses=set(),
 		hostnames=set(),
 	)
+	key = _require_rsa_private_key(key)
 	certificates = perform_certificate_signing_request(csr, contact_email)
 	server_cert: x509.Certificate | None = None
 	new_ca_certs = []
@@ -558,7 +568,7 @@ def create_letsencrypt_certificate() -> tuple[x509.Certificate, rsa.RSAPrivateKe
 		logger.info("Storing Let's Encrypt CA cert %s / %s", cert.subject, cert.serial_number)
 		store_opsi_ca_cert(cert)
 
-	return server_cert, key
+	return server_cert, _require_rsa_private_key(key)
 
 
 def depotserver_setup_opsi_ca() -> bool:
@@ -697,6 +707,7 @@ def configserver_setup_opsi_ca() -> bool:
 			key=cur_ca_key if renew else None,
 			permitted_domains=config.ssl_ca_permitted_domains or None,
 		)
+		cur_ca_key = _require_rsa_private_key(cur_ca_key)
 		if create:
 			store_opsi_ca_key(cur_ca_key)
 		store_opsi_ca_cert(cur_ca_crt)

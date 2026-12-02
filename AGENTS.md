@@ -8,7 +8,3 @@ The behavior of opsiconfd is specified in the repository `opsi-spec` (`git@gitla
 - Read the `README.md` of a feature before its other files. Load only the files the task needs.
 - Files with `status: planned` describe behavior that is not implemented yet.
 - The `AGENTS.md` of `opsi-spec` describes how to work with the specification.
-
-## Coding standards
-
-Follow the instructions in `.github/instructions/*.instructions.md`.

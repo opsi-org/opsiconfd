@@ -9,12 +9,15 @@ test opsiconfd.backend.rpc.depot
 
 import os
 import shutil
+from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from opsi.exception import BackendError
 from opsi.opsi.service.model.object import ProductIcon
 
+from opsiconfd.backend.rpc.depot import replace_directory
 from tests.utils import UnprotectedBackend, backend, clean_mysql, make_png  # noqa: F401
 
 TESTDIR = Path("tests/data/workbench/test_dir")
@@ -22,6 +25,33 @@ TESTFILE = TESTDIR / "testfile"
 TESTPACKAGE_NAME = "localboot_legacy"
 TESTPACKAGE = Path(f"tests/data/workbench/{TESTPACKAGE_NAME}_42.0-1337.opsi")
 CONTROLFILE = Path("tests/data/workbench/control")
+
+
+@pytest.fixture
+def package_dir(tmp_path: Path) -> Generator[Path]:
+	"""Source directory of a package in a temporary workbench. Depot and boot directory are temporary as well."""
+	(tmp_path / "depot").mkdir()
+	with (
+		patch("opsiconfd.backend.rpc.depot.WORKBENCH_DIR", str(tmp_path / "workbench")),
+		patch("opsiconfd.backend.rpc.depot.DEPOT_DIR", str(tmp_path / "depot")),
+		patch("opsiconfd.backend.rpc.depot.PRODUCT_BOOT_DIR", str(tmp_path / "boot")),
+	):
+		yield tmp_path / "workbench" / "test_package"
+
+
+def write_package_source(
+	package_dir: Path, product_version: str, file_content: bytes, *, property_default: str = "a", failing_script: str | None = None
+) -> None:
+	"""Write the source of the package `localboot_new`, optionally with a package script that fails."""
+	shutil.rmtree(package_dir, ignore_errors=True)
+	(package_dir / "OPSI").mkdir(parents=True)
+	(package_dir / "CLIENT_DATA").mkdir()
+	(package_dir / "CLIENT_DATA" / "test.file").write_bytes(file_content)
+	control = CONTROLFILE.read_text(encoding="utf-8")
+	control = control.replace("version: 42.0", f"version: {product_version}").replace('default: ["a"]', f'default: ["{property_default}"]')
+	(package_dir / "OPSI" / "control").write_text(control, encoding="utf-8")
+	if failing_script:
+		(package_dir / "OPSI" / failing_script).write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
 
 
 def test_workbench_buildPackage(
@@ -221,3 +251,71 @@ def test_depot_installPackage_icon(
 		backend.depot_installPackage(str(package_file), forceProductId="icon_renamed")
 		assert [icon.getIdent() for icon in get_icons("icon_renamed")] == ["icon_renamed;42.0;1337;default;image/png"]
 		assert len(get_icons()) == 1
+
+
+@pytest.mark.parametrize("failing_script", ["preinst", "postinst"])
+def test_depot_installPackage_restores_previous_version_on_script_failure(
+	backend: UnprotectedBackend,  # noqa: F811
+	tmp_path: Path,
+	package_dir: Path,
+	failing_script: str,
+) -> None:
+	depot_path = tmp_path / "depot"
+	write_package_source(package_dir, "42.0", b"old")
+	backend.workbench_installPackage(package_dir.name)
+	write_package_source(package_dir, "43.0", b"new", property_default="b", failing_script=failing_script)
+
+	with pytest.raises(BackendError, match=failing_script):
+		backend.workbench_installPackage(package_dir.name)
+
+	product_on_depots = backend.productOnDepot_getObjects(productId="localboot_new")
+	assert [(pod.productVersion, pod.locked) for pod in product_on_depots] == [("42.0", False)]
+	assert [product.productVersion for product in backend.product_getObjects(id="localboot_new")] == ["42.0"]
+	property_states = backend.productPropertyState_getObjects(productId="localboot_new", propertyId="propname")
+	assert [property_state.values for property_state in property_states] == [["a"]]
+	assert (depot_path / "localboot_new" / "test.file").read_bytes() == b"old"
+	assert [path.name for path in depot_path.iterdir()] == ["localboot_new"]
+
+
+@pytest.mark.parametrize("failing_script", ["preinst", "postinst"])
+def test_depot_installPackage_removes_product_on_failed_first_install(
+	backend: UnprotectedBackend,  # noqa: F811
+	tmp_path: Path,
+	package_dir: Path,
+	failing_script: str,
+) -> None:
+	write_package_source(package_dir, "42.0", b"new", failing_script=failing_script)
+
+	with pytest.raises(BackendError, match=failing_script):
+		backend.workbench_installPackage(package_dir.name)
+
+	assert backend.productOnDepot_getObjects(productId="localboot_new") == []
+	assert backend.product_getObjects(id="localboot_new") == []
+	assert backend.productPropertyState_getObjects(productId="localboot_new") == []
+	assert list((tmp_path / "depot").iterdir()) == []
+
+
+def test_depot_installPackage_keeps_product_locked_if_files_are_not_restored(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	write_package_source(package_dir, "42.0", b"old")
+	backend.workbench_installPackage(package_dir.name)
+	write_package_source(package_dir, "43.0", b"new", failing_script="postinst")
+	replacements = []
+
+	def fail_on_restore(new_dir: Path, target: Path, old_dir: Path) -> None:
+		"""Replace the directory on the first call, fail on the following restore."""
+		replacements.append(target)
+		if len(replacements) > 1:
+			raise OSError("Restore failed")
+		replace_directory(new_dir, target, old_dir)
+
+	with (
+		patch("opsiconfd.backend.rpc.depot.replace_directory", side_effect=fail_on_restore),
+		pytest.raises(BackendError, match="postinst"),
+	):
+		backend.workbench_installPackage(package_dir.name)
+
+	product_on_depots = backend.productOnDepot_getObjects(productId="localboot_new")
+	assert [(pod.productVersion, pod.locked) for pod in product_on_depots] == [("43.0", True)]

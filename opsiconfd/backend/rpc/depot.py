@@ -30,6 +30,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
+from cryptography.x509.oid import ExtendedKeyUsageOID
+from opsi.crypt import ssl as crypt_ssl
+from opsi.crypt.ssl import create_server_cert
 from opsi.exception import (
 	BackendBadValueError,
 	BackendError,
@@ -50,8 +54,10 @@ from opsi.util.version import compare_versions
 
 # python-opsi's published release doesn't carry opsi.opsi.package.signing yet (it ships ahead
 # of that release) - importing it must not crash opsiconfd's startup, since this module is
-# loaded unconditionally via backend/rpc/main.py. depot_requestPackageSigningCertificate and
-# the install-time verification step both check for None and degrade instead of crashing.
+# loaded unconditionally via backend/rpc/main.py. The install-time verification step checks
+# for None and degrades instead of crashing. depot_requestPackageSigningCertificate doesn't
+# need this guard: opsi.crypt.ssl (imported above) always exists, even in the old release -
+# only its newer functions are missing there, and this RPC method only uses those.
 try:
 	from opsi.opsi.package import signing as package_signing
 except ImportError:
@@ -118,7 +124,7 @@ def exchange_paths(path_a: Path, path_b: Path) -> bool:
 	"""
 	try:
 		renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-	except OSError, AttributeError:
+	except (OSError, AttributeError):
 		return False
 
 	if renameat2(AT_FDCWD, os.fsencode(path_a), AT_FDCWD, os.fsencode(path_b), RENAME_EXCHANGE) == 0:
@@ -345,12 +351,14 @@ class RPCDepotserverMixin(Protocol):
 		session = contextvar_client_session.get()
 		if not session or not session.is_admin:
 			raise BackendPermissionDeniedError("Only an opsi admin may request a package-signing certificate")
-		if package_signing is None:
-			raise BackendUnaccomplishableError(
-				"python-opsi with OTW16 package-signing support is not installed - this feature is not available yet."
-			)
 
 		csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+		if not csr.is_signature_valid:
+			raise BackendBadValueError("CSR signature is invalid")
+		public_key = csr.public_key()
+		if not isinstance(public_key, EllipticCurvePublicKey) or not isinstance(public_key.curve, crypt_ssl.REQUIRED_CURVE):
+			raise BackendBadValueError(f"CSR public key must be ECDSA with curve P-256, got {type(public_key)}")
+
 		intermediate_cert = x509.load_pem_x509_certificate(SIGNING_CA_DIR.joinpath("intermediate-cert.pem").read_bytes())
 		intermediate_key_cred = SIGNING_CA_DIR.joinpath("intermediate-key.pem.cred")
 		# opsiconfd drops root privileges early and serves RPCs as its own unprivileged user
@@ -361,7 +369,23 @@ class RPCDepotserverMixin(Protocol):
 			check=True, capture_output=True,
 		).stdout
 		intermediate_key = serialization.load_pem_private_key(key_pem, password=None)
-		issued_cert = package_signing.issue_cert_from_csr(csr, intermediate_cert, intermediate_key, purpose="opsi-package")
+		if not isinstance(intermediate_key, EllipticCurvePrivateKey):
+			raise BackendError(f"Signing intermediate key must be ECDSA, got {type(intermediate_key)}")
+		issued_cert, _ = create_server_cert(
+			subject=crypt_ssl.x509_name_to_dict(csr.subject),
+			valid_days=2 * 365,
+			ip_addresses=set(),
+			hostnames=set(),
+			ca_key=intermediate_key,
+			ca_cert=intermediate_cert,
+			public_key=public_key,
+			key_usage=x509.KeyUsage(
+				digital_signature=True, content_commitment=False, key_encipherment=False,
+				data_encipherment=False, key_agreement=False, key_cert_sign=False, crl_sign=False,
+				encipher_only=False, decipher_only=False,
+			),
+			extended_key_usage=[ExtendedKeyUsageOID.CODE_SIGNING, crypt_ssl.EKU_OPSI_PACKAGE],
+		)
 		logger.notice("Issued package-signing certificate for %r, requested by %r", csr.subject, session.username)
 		return (
 			issued_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
@@ -697,6 +721,33 @@ class RPCDepotserverMixin(Protocol):
 				sock.sendto(payload, (broadcast_address, port))
 
 
+def stage_and_verify_package_signature(filename: str, temp_dir: Path | None) -> str:
+	"""
+	OTW16 staging requirement: copy the package into a directory writable only by the opsi
+	service before verifying it, then verify and extract that same staged copy (never the
+	original path again) - so it can't be swapped out between the verification check here and
+	extraction further down in install_package()'s get_opsi_package(). Returns the staged path.
+	"""
+	staging_dir = tempfile.mkdtemp(dir=str(temp_dir) if temp_dir else TMP_DIR)
+	staged_filename = str(Path(staging_dir) / Path(filename).name)
+	shutil.copy2(filename, staged_filename)
+	os.chmod(staged_filename, 0o600)
+
+	if package_signing is None:
+		logger.debug("python-opsi with OTW16 package-signing support is not installed, skipping signature verification")
+	else:
+		trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
+		verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
+		if not verification.valid:
+			if trust_store.mode == "enforce":
+				raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
+			if trust_store.mode == "warn":
+				logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
+		elif verification.signed_by:
+			logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
+	return staged_filename
+
+
 class DepotserverPackageManager:
 	"""
 	PackageManager handling opsi Depotservers
@@ -994,28 +1045,7 @@ class DepotserverPackageManager:
 			if not os.access(filename, os.R_OK):
 				raise BackendIOError(f"Read access denied for package file '{filename}'")
 
-			# OTW16 staging requirement: copy the package into a directory writable only by
-			# the opsi service before verifying it, then verify and extract that same staged
-			# copy (never the original path again) - so it can't be swapped out between the
-			# verification check below and extraction further down in get_opsi_package().
-			staging_dir = tempfile.mkdtemp(dir=str(temp_dir) if temp_dir else TMP_DIR)
-			staged_filename = str(Path(staging_dir) / Path(filename).name)
-			shutil.copy2(filename, staged_filename)
-			os.chmod(staged_filename, 0o600)
-
-			if package_signing is None:
-				logger.debug("python-opsi with OTW16 package-signing support is not installed, skipping signature verification")
-			else:
-				trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
-				verification = package_signing.verify_package_archive(Path(staged_filename), trust_store)
-				if not verification.valid:
-					if trust_store.mode == "enforce":
-						raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
-					if trust_store.mode == "warn":
-						logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
-				elif verification.signed_by:
-					logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
-			filename = staged_filename
+			filename = stage_and_verify_package_signature(filename, temp_dir)
 
 			try:
 				with get_opsi_package(filename, temp_dir, force_product_id) as (opsi_package, tmp_unpack_dir):

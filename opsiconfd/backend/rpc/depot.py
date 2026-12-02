@@ -722,13 +722,10 @@ class RPCDepotserverMixin(Protocol):
 
 
 def stage_and_verify_package_signature(filename: str, temp_dir: Path | None) -> str:
-	"""
-	OTW16 staging requirement: copy the package into a directory writable only by the opsi
-	service before verifying it, then verify and extract that same staged copy (never the
-	original path again) - so it can't be swapped out between the verification check here and
-	extraction further down in install_package()'s get_opsi_package(). Returns the staged path.
-	"""
-	staging_dir = tempfile.mkdtemp(dir=str(temp_dir) if temp_dir else TMP_DIR)
+	"""Copies the package to a staged path, verifies its signature, and returns that path."""
+	base_dir = str(temp_dir) if temp_dir else TMP_DIR
+	os.makedirs(base_dir, exist_ok=True)
+	staging_dir = tempfile.mkdtemp(dir=base_dir)
 	staged_filename = str(Path(staging_dir) / Path(filename).name)
 	shutil.copy2(filename, staged_filename)
 	os.chmod(staged_filename, 0o600)

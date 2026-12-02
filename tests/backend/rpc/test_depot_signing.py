@@ -126,6 +126,21 @@ def test_stage_and_verify_package_signature_copies_with_restricted_perms(tmp_pat
 	assert original.exists()  # original must be left untouched
 
 
+def test_stage_and_verify_package_signature_creates_missing_temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+	original = tmp_path / "original.opsi"
+	original.write_bytes(b"content")
+	missing_dir = tmp_path / "not-created-yet" / "nested"
+
+	monkeypatch.setattr(depot_module.package_signing, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
+	monkeypatch.setattr(
+		depot_module.package_signing, "verify_package_archive", lambda *a, **k: SimpleNamespace(valid=True, reason="", signed_by=None)
+	)
+
+	staged = stage_and_verify_package_signature(str(original), missing_dir)
+
+	assert Path(staged).read_bytes() == b"content"
+
+
 def test_stage_and_verify_package_signature_raises_in_enforce_mode_on_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 	original = tmp_path / "original.opsi"
 	original.write_bytes(b"tampered content")

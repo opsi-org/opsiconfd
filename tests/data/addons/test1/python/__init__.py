@@ -18,7 +18,7 @@ from opsi.exception import OpsiServiceAuthenticationError, OpsiServicePermission
 from starlette.types import Receive, Send
 
 from opsiconfd.addon import Addon
-from opsiconfd.session import ACCESS_ROLE_AUTHENTICATED, ACCESS_ROLE_PUBLIC
+from opsiconfd.session import AccessRole
 from opsiconfd.utils.fastapi import remove_route_path
 
 from .const import ADDON_ID, ADDON_NAME, ADDON_VERSION
@@ -92,9 +92,9 @@ class AddonTest1(Addon):
 	async def handle_request(self, connection: HTTPConnection, receive: Receive, send: Send) -> bool:
 		"""Called on every request where the path matches the addons router prefix.
 		Return true to skip further request processing."""
-		connection.scope["required_access_role"] = ACCESS_ROLE_AUTHENTICATED
+		connection.scope["required_access_role"] = AccessRole.AUTHENTICATED
 		if connection.scope["path"].startswith((f"{self.router_prefix}/public", f"{self.router_prefix}/static")):
-			connection.scope["required_access_role"] = ACCESS_ROLE_PUBLIC
+			connection.scope["required_access_role"] = AccessRole.PUBLIC
 		elif connection.scope["path"] == f"{self.router_prefix}/login":
 			connection.scope["session"].username = "fakeuser"
 			connection.scope["session"].authenticated = True

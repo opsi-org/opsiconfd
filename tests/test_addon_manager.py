@@ -16,12 +16,17 @@ import pytest
 from _pytest.fixtures import FixtureFunction
 
 from opsiconfd.addon import AddonManager
+from opsiconfd.application import app
+from opsiconfd.session import SessionMiddleware, add_public_paths
 
 from .utils import (  # noqa: F401
+	ADMIN_PASS,
+	ADMIN_USER,
 	Config,
 	OpsiconfdTestClient,
 	clean_redis,
 	config,
+	get_config,
 	test_client,
 )
 
@@ -142,6 +147,29 @@ def test_addon_public_path(
 
 	res = test_client.get("/addons/test1/public")
 	assert res.status_code == 200
+
+
+def test_addon_raises_access_role_of_public_path(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	cleanup: FixtureFunction,
+) -> None:
+	# The addon requires authentication for all paths except /public and /static
+	with get_config({"addon_dirs": [os.path.abspath("tests/data/addons")]}):
+		AddonManager().load_addons()
+		# The middleware is added when the first request is processed
+		res = test_client.get("/addons/test1/public")
+		assert res.status_code == 200
+
+		add_public_paths(app, ("/addons/test1",))
+		public_paths = next(middleware for middleware in app.user_middleware if middleware.cls is SessionMiddleware).kwargs["public_path"]
+		try:
+			res = test_client.get("/addons/test1")
+			assert res.status_code == 401
+
+			res = test_client.get("/addons/test1", auth=(ADMIN_USER, ADMIN_PASS))
+			assert res.status_code == 200
+		finally:
+			public_paths.remove("/addons/test1")
 
 
 def test_addon_auth(

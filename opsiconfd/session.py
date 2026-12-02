@@ -14,7 +14,10 @@ import base64
 import re
 import time
 import uuid
+import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import lru_cache
 from hmac import compare_digest
 from ipaddress import ip_network
@@ -79,9 +82,25 @@ from opsiconfd.utils.modules import module_available
 # 	It can do something to that response or run any needed code.
 # 	Then it returns the response.
 
-ACCESS_ROLE_PUBLIC = "public"
-ACCESS_ROLE_AUTHENTICATED = "authenticated"
-ACCESS_ROLE_ADMIN = "admin"
+
+class AccessRole(StrEnum):
+	"""Role a caller needs to access a path."""
+
+	PUBLIC = "public"
+	AUTHENTICATED = "authenticated"
+	ADMIN = "admin"
+
+
+# Deprecated names of the access roles, provided by the module level __getattr__
+_DEPRECATED_ACCESS_ROLE_CONSTANTS = {
+	"ACCESS_ROLE_PUBLIC": AccessRole.PUBLIC,
+	"ACCESS_ROLE_AUTHENTICATED": AccessRole.AUTHENTICATED,
+	"ACCESS_ROLE_ADMIN": AccessRole.ADMIN,
+}
+# Paths starting with one of these prefixes require an authenticated caller, all other non-public paths require an admin
+AUTHENTICATED_PATH_PREFIXES = ("/rpc", "/messagebus", "/file-transfer", "/auth")
+# Credentials sent to these public paths are not used to authenticate the request
+NO_HEADER_AUTH_PATHS = ("/auth/session_id", "/auth/wait_authenticated")
 SESSION_COOKIE_NAME = "opsiconfd-session"
 SESSION_COOKIE_ATTRIBUTES = ("SameSite=Strict", "Secure")
 MESSAGEBUS_IN_USE_TIMEOUT = 60
@@ -106,6 +125,26 @@ session_data_msgpack_decoder = msgspec.msgpack.Decoder()
 AUTH_HEADERS = {"WWW-Authenticate": 'Basic realm="opsi", charset="UTF-8"'}
 
 logger = get_logger("opsiconfd.session")
+
+
+def __getattr__(name: str) -> AccessRole:
+	"""
+	Provide the deprecated constants `ACCESS_ROLE_PUBLIC`, `ACCESS_ROLE_AUTHENTICATED` and `ACCESS_ROLE_ADMIN`.
+
+	Args:
+		name: Name of the module attribute.
+
+	Returns:
+		The access role the deprecated constant stands for.
+
+	Raises:
+		AttributeError: If the module has no such attribute.
+	"""
+	access_role = _DEPRECATED_ACCESS_ROLE_CONSTANTS.get(name)
+	if access_role is None:
+		raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+	warnings.warn(f"{name} is deprecated, use AccessRole.{access_role.name} instead", DeprecationWarning, stacklevel=2)
+	return access_role
 
 
 @lru_cache(maxsize=128)
@@ -197,6 +236,53 @@ def path_startswith(path: str, prefix: str, case_sensitive: bool = True) -> bool
 	return path == prefix or path.startswith(f"{prefix}/")
 
 
+def get_required_access_role(path: str, public_paths: Iterable[str], share: Share | VirtualRoot | None) -> AccessRole:
+	"""
+	Get the role a caller needs to access a path.
+
+	A share takes precedence over the public paths and the path prefixes.
+
+	Args:
+		path: The request path.
+		public_paths: Paths that are accessible without authentication, including the paths below them.
+		share: The share the path belongs to, as returned by `resolve_share_path`.
+
+	Returns:
+		The required access role.
+	"""
+	if isinstance(share, Share):
+		return AccessRole.PUBLIC if share.anonymous_read else AccessRole.AUTHENTICATED
+	if isinstance(share, VirtualRoot):
+		return AccessRole.AUTHENTICATED
+	if not path:
+		return AccessRole.ADMIN
+	if path == "/" or any(path_startswith(path, public_path) for public_path in public_paths):
+		return AccessRole.PUBLIC
+	if path.startswith(AUTHENTICATED_PATH_PREFIXES):
+		return AccessRole.AUTHENTICATED
+	return AccessRole.ADMIN
+
+
+def get_admin_groupname() -> str:
+	"""
+	Get the name of the admin group.
+
+	Returns:
+		The lower-case group name, an empty string if no admin group is configured.
+	"""
+	return (opsi_config.get("groups", "admingroup") or "").lower()
+
+
+def get_readonly_groupname() -> str:
+	"""
+	Get the name of the read-only group.
+
+	Returns:
+		The lower-case group name, an empty string if no read-only group is configured.
+	"""
+	return (opsi_config.get("groups", "readonly") or "").lower()
+
+
 class SessionMiddleware:
 	def __init__(self, app: FastAPI, public_path: list[str] | None = None) -> None:
 		self.app = app
@@ -233,129 +319,203 @@ class SessionMiddleware:
 					return cookie_l[1].strip().lower()
 		return None
 
-	async def handle_request(self, connection: HTTPConnection, receive: Receive, send: Send) -> None:
+	def _check_availability(self, client_addr: str) -> None:
+		"""
+		Reject the request if the server is overloaded or in maintenance mode.
+
+		Args:
+			client_addr: The address of the client.
+
+		Raises:
+			HTTPException: With status 503 if the server does not accept requests from the client currently.
+		"""
 		overload_time_left = self.check_overload()
-		if overload_time_left and connection.scope["client"][0] not in ("127.0.0.1", "::1"):
-			retry_after = int(overload_time_left)
+		if overload_time_left and client_addr not in ("127.0.0.1", "::1"):
 			raise HTTPException(
 				status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
 				detail="Server overload",
-				headers={"Retry-After": str(retry_after)},
+				headers={"Retry-After": str(int(overload_time_left))},
 			)
-		if isinstance(opsiconfd_app.app_state, MaintenanceState):
-			client_in_exceptions = False
-			for network in opsiconfd_app.app_state.address_exceptions or []:
-				if ip_address_in_network(connection.scope["client"][0], network):
-					client_in_exceptions = True
-					break
-			if not client_in_exceptions:
-				raise HTTPException(
-					status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-					detail=opsiconfd_app.app_state.message,
-					headers={"Retry-After": str(opsiconfd_app.app_state.retry_after)},
-				)
+
+		app_state = opsiconfd_app.app_state
+		if not isinstance(app_state, MaintenanceState):
+			return
+		if any(ip_address_in_network(client_addr, network) for network in app_state.address_exceptions or []):
+			return
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=app_state.message,
+			headers={"Retry-After": str(app_state.retry_after)},
+		)
+
+	@staticmethod
+	def _should_authenticate(connection: HTTPConnection, required_access_role: AccessRole) -> bool:
+		"""
+		Check if the request has to be authenticated by its authorization header.
+
+		Requests for public paths are authenticated only if they send credentials.
+
+		Args:
+			connection: The connection of the request.
+			required_access_role: The access role the path requires.
+
+		Returns:
+			`True` if the request has to be authenticated.
+		"""
+		if required_access_role != AccessRole.PUBLIC:
+			return True
+		path = connection.scope["path"]
+		return bool(connection.headers.get("authorization")) and path not in NO_HEADER_AUTH_PATHS and not path.startswith("/saml")
+
+	@staticmethod
+	async def _handle_addon_request(connection: HTTPConnection, receive: Receive, send: Send) -> bool:
+		"""
+		Pass the request to the addon the path belongs to.
+
+		The addon can change `required_access_role` and `session` in the scope of the connection.
+
+		Args:
+			connection: The connection of the request.
+			receive: The ASGI receive callable.
+			send: The ASGI send callable.
+
+		Returns:
+			`True` if the addon has processed the request completely.
+		"""
+		path = connection.scope["path"]
+		if not path.startswith("/addons"):
+			return False
+		addon = AddonManager().get_addon_by_path("/".join(path.split("/", 3)[:3]))
+		if not addon:
+			return False
+		logger.debug("Calling %s.handle_request for path '%s'", addon, path)
+		return bool(await addon.handle_request(connection, receive, send))
+
+	async def _authenticate_request(self, connection: HTTPConnection, required_access_role: AccessRole) -> None:
+		"""
+		Authenticate the request by its authorization header if the session is not authenticated yet.
+
+		Args:
+			connection: The connection of the request.
+			required_access_role: The access role the path requires.
+
+		Raises:
+			Exception: If the authentication fails and the path is not public.
+		"""
+		session: OPSISession | None = connection.scope["session"]
+		if session and session.username and session.authenticated:
+			return
+		if not self._should_authenticate(connection, required_access_role):
+			return
+		try:
+			auth = get_header_auth(connection.headers)
+			await authenticate(
+				scope=connection.scope,
+				username="" if isinstance(auth, BearerAuth) else auth.username,
+				password=auth.token if isinstance(auth, BearerAuth) else auth.password,
+				password_is_token=isinstance(auth, BearerAuth),
+			)
+		except Exception:
+			# A failed authentication does not prevent the access to public paths
+			if required_access_role != AccessRole.PUBLIC:
+				raise
+
+	@staticmethod
+	async def _authorize_request(scope: Scope, required_access_role: AccessRole, share: Share | VirtualRoot | None) -> None:
+		"""
+		Check if the session fulfills the required access role and may access the requested share.
+
+		Args:
+			scope: The scope of the connection.
+			required_access_role: The access role the path requires.
+			share: The share the path belongs to.
+
+		Raises:
+			OpsiServiceAuthenticationError: If the path requires an authenticated session and the session is not authenticated.
+			OpsiServicePermissionError: If the permissions of the session are not sufficient.
+			ConnectionRefusedError: If an admin connects from an address outside of the admin networks.
+		"""
+		session: OPSISession | None = scope["session"]
+		method = scope.get("method")
+		path = scope.get("path")
+		client_addr = scope["client"][0]
+
+		if required_access_role == AccessRole.ADMIN:
+			if not session:
+				raise OpsiServicePermissionError(f"No admin permissions {method} {path}")
+			if not session.authenticated or not session.is_admin:
+				raise OpsiServicePermissionError(f"Not an admin user '{session.username}' {method} {path}")
+			await check_admin_network(session.username, client_addr)
+			return
+
+		if required_access_role == AccessRole.AUTHENTICATED and not (session and session.username and session.authenticated):
+			raise OpsiServiceAuthenticationError(f"Not authenticated {method} {path}")
+
+		if not isinstance(share, Share):
+			return
+
+		access_mode = get_access_mode(method, share)
+		if not is_access_allowed(share, access_mode, session):
+			username = session.username if session else ""
+			raise OpsiServicePermissionError(f"No {access_mode} access to share '{share.name}' for user '{username}' {method} {path}")
+
+		if session and get_caller_group(session) == CallerGroup.ADMIN and not share.anonymous_read:
+			await check_admin_network(session.username, client_addr)
+
+	async def handle_request(self, connection: HTTPConnection, receive: Receive, send: Send) -> None:
+		"""
+		Process a request: load the session, authenticate and authorize the caller and call the application.
+
+		Args:
+			connection: The connection of the request.
+			receive: The ASGI receive callable.
+			send: The ASGI send callable.
+
+		Raises:
+			Exception: If the request is rejected, see `handle_request_exception` for the handling.
+		"""
+		scope = connection.scope
+		client_addr = scope["client"][0]
+		self._check_availability(client_addr)
 
 		with server_timing("session_handling") as timing:
-			scope = connection.scope
 			session = scope["session"] = None
 			path = scope["path"]
 			logger.trace("SessionMiddleware %s", scope)
 
-			await check_network(scope["client"][0])
+			await check_network(client_addr)
 
 			if scope["type"] not in ("http", "websocket"):
 				await self.app(scope, receive, send)
 				return
 
-			# Set default access role
-			required_access_role = ACCESS_ROLE_ADMIN
-			access_role_public = ACCESS_ROLE_PUBLIC
-			if path:
-				if path == "/":
-					required_access_role = access_role_public
-				for pub_path in self._public_path:
-					if path_startswith(path, pub_path):
-						required_access_role = access_role_public
-						break
-			if required_access_role != ACCESS_ROLE_PUBLIC and path.startswith(("/rpc", "/messagebus", "/file-transfer", "/auth")):
-				required_access_role = ACCESS_ROLE_AUTHENTICATED
-
 			share = resolve_share_path(path)
-			if isinstance(share, Share):
-				required_access_role = ACCESS_ROLE_PUBLIC if share.anonymous_read else ACCESS_ROLE_AUTHENTICATED
-			elif isinstance(share, VirtualRoot):
-				required_access_role = ACCESS_ROLE_AUTHENTICATED
-			scope["required_access_role"] = required_access_role
+			required_access_role = scope["required_access_role"] = get_required_access_role(path, self._public_path, share)
 
-			# Get session
-			session_id = connection.query_params.get("session_id")
-			if not session_id:
-				session_id = self.get_session_id_from_headers(connection.headers)
-
-			do_auth = required_access_role != ACCESS_ROLE_PUBLIC or (
-				bool(connection.headers.get("authorization"))
-				and path not in ("/auth/session_id", "/auth/wait_authenticated")
-				and not path.startswith("/saml")
-			)
+			session_id = connection.query_params.get("session_id") or self.get_session_id_from_headers(connection.headers)
+			should_authenticate = self._should_authenticate(connection, required_access_role)
 			logger.debug(
 				"client=%r - path=%r - required_access_role=%r - session_id=%r - do_auth=%r",
 				scope["client"],
 				path,
-				required_access_role,
+				required_access_role.value,
 				bool(session_id),
-				do_auth,
+				should_authenticate,
 			)
-			if session_id or do_auth:
-				addr = scope["client"]
+			if session_id or should_authenticate:
 				session = scope["session"] = await session_manager.get_session(
-					client_addr=addr[0], headers=connection.headers, session_id=session_id
+					client_addr=client_addr, headers=connection.headers, session_id=session_id
 				)
 
 			started_authenticated = session and session.authenticated
 
-			# Addon request processing
-			if path.startswith("/addons"):
-				addon = AddonManager().get_addon_by_path("/".join(path.split("/", 3)[:3]))
-				if addon:
-					logger.debug("Calling %s.handle_request for path '%s'", addon, path)
-					if await addon.handle_request(connection, receive, send):
-						return
-					# required_access_role and session can be changed by addon
-					required_access_role = connection.scope["required_access_role"]
-					session = connection.scope["session"]
+			if await self._handle_addon_request(connection, receive, send):
+				return
+			# The addon may have changed the required access role and the session
+			required_access_role = scope["required_access_role"] = AccessRole(scope["required_access_role"])
 
-			if do_auth and (not session or not session.username or not session.authenticated):
-				try:
-					auth = get_header_auth(connection.headers)
-					await authenticate(
-						scope=connection.scope,
-						username="" if isinstance(auth, BearerAuth) else auth.username,
-						password=auth.token if isinstance(auth, BearerAuth) else auth.password,
-						password_is_token=isinstance(auth, BearerAuth),
-					)
-				except Exception:
-					if required_access_role != ACCESS_ROLE_PUBLIC:
-						raise
-
-			if required_access_role == ACCESS_ROLE_ADMIN:
-				if not session:
-					raise OpsiServicePermissionError(f"No admin permissions {scope.get('method')} {scope.get('path')}")
-
-				if not session.is_admin:
-					raise OpsiServicePermissionError(f"Not an admin user '{session.username}' {scope.get('method')} {scope.get('path')}")
-
-				await check_admin_network(session.username, scope["client"][0])
-
-			elif isinstance(share, Share):
-				access_mode = get_access_mode(scope.get("method"), share)
-				if not is_access_allowed(share, access_mode, session):
-					username = session.username if session else ""
-					raise OpsiServicePermissionError(
-						f"No {access_mode} access to share '{share.name}' for user '{username}' {scope.get('method')} {path}"
-					)
-
-				if session and get_caller_group(session) == CallerGroup.ADMIN and not share.anonymous_read:
-					await check_admin_network(session.username, scope["client"][0])
+			await self._authenticate_request(connection, required_access_role)
+			await self._authorize_request(scope, required_access_role, share)
 
 		if started_authenticated and timing["session_handling"] > 1000:
 			logger.warning("Session handling took %0.2fms", timing["session_handling"])
@@ -994,6 +1154,45 @@ class OPSISession:
 		self.is_read_only = False
 		self.is_agent = False
 
+	def set_user_identity(self, *, username: str, groups: set[str], is_agent: bool = False) -> None:
+		"""
+		Mark the session as authenticated with the identity of a user.
+
+		The admin and read-only state is derived from the groups. The identity of a host is removed.
+
+		Args:
+			username: The name of the user.
+			groups: The lower-case names of the groups the user is a member of.
+			is_agent: Whether the user is an opsi agent.
+		"""
+		self.username = username
+		self.user_groups = groups
+		self.host_id = None
+		self.host_type = None
+		self.is_admin = get_admin_groupname() in groups
+		self.is_read_only = get_readonly_groupname() in groups
+		self.is_agent = is_agent
+		self.authenticated = True
+
+	def set_host_identity(self, *, host_id: str, host_type: Literal["OpsiConfigserver", "OpsiDepotserver", "OpsiClient"]) -> None:
+		"""
+		Mark the session as authenticated with the identity of a host.
+
+		Config servers and depot servers are admins. The groups of a user are removed.
+
+		Args:
+			host_id: The ID of the host, which is used as username.
+			host_type: The type of the host.
+		"""
+		self.username = host_id
+		self.user_groups = set()
+		self.host_id = host_id
+		self.host_type = host_type
+		self.is_admin = host_type in ("OpsiConfigserver", "OpsiDepotserver")
+		self.is_read_only = False
+		self.is_agent = False
+		self.authenticated = True
+
 	async def init_new_session(self) -> None:
 		"""Generate a new session id if number of client sessions is less than max client sessions."""
 		self._reset_auth_data()
@@ -1390,15 +1589,11 @@ async def authenticate_host(scope: Scope) -> None:
 			authentication_failure_reason=AuditLogAuthenticationFailureReason.INVALID_CREDENTIALS,
 		)
 
-	session.authenticated = True
-	session.is_read_only = False
-	session.is_agent = False
-	session.is_admin = session.host_type in ("OpsiConfigserver", "OpsiDepotserver")
 	if session.username != host.id:
-		session.username = host.id
 		if not scope.get("response-headers"):
 			scope["response-headers"] = {}
-		scope["response-headers"]["X-opsi-new-host-id"] = session.username
+		scope["response-headers"]["X-opsi-new-host-id"] = host.id
+	session.set_host_identity(host_id=host.id, host_type=host_type)
 
 	if session.host_type == "OpsiClient":
 		logger.info("OpsiClient authenticated, updating host object")
@@ -1675,8 +1870,8 @@ async def _authenticate(*, scope: Scope, username: str, password: str, password_
 			session.add_auth_methods(AuthenticationMethod.TOTP)
 			logger.info("OTP MFA successful")
 
-	admin_groupname = opsi_config.get("groups", "admingroup").lower()
-	readonly_groupname = opsi_config.get("groups", "readonly").lower()
+	admin_groupname = get_admin_groupname()
+	readonly_groupname = get_readonly_groupname()
 	groups = set()
 	is_agent = False
 	user_updated = False
@@ -1739,11 +1934,7 @@ async def _authenticate(*, scope: Scope, username: str, password: str, password_
 			await backend.async_call("user_updateObjects", users=[user])
 			logger.info("Updated password hash for user %r to algorithm %r", session.username, password_hashing_algorithm)
 
-	session.authenticated = True
-	session.user_groups = groups
-	session.is_admin = admin_groupname in groups
-	session.is_read_only = readonly_groupname in groups
-	session.is_agent = is_agent
+	session.set_user_identity(username=session.username, groups=groups, is_agent=is_agent)
 
 	logger.info(
 		"Authentication successful for user %r, groups %r, admin group is %r, admin: %r, readonly group is %r, readonly: %r",

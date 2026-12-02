@@ -46,6 +46,7 @@ from .utils import (  # noqa: F401
 	clean_redis,
 	config,
 	get_config,
+	get_opsi_config,
 	test_client,
 )
 
@@ -370,6 +371,7 @@ def test_saml_login(
 				"saml-role-group-mappings": [" view-profile=map-view-profile  ", " offline_access =  group_offline_access"],
 			}
 		),
+		get_opsi_config([{"category": "groups", "config": "readonly", "value": "uma_authorization"}]),
 	):
 		res = test_client.get("/auth/saml/login", follow_redirects=False)
 		assert res.status_code == 307
@@ -416,6 +418,8 @@ def test_saml_login(
 					}
 					assert session_data["authenticated"] is True
 					assert session_data["is_admin"] is True
+					# The read-only flag is derived from the groups like for all other users
+					assert session_data["is_read_only"] is True
 					assert session_data["auth_methods"] == {"saml"}
 
 			else:

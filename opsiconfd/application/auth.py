@@ -29,7 +29,7 @@ from starlette.concurrency import run_in_threadpool
 
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.auth.saml import get_sp_metadata_xml, get_sp_url, saml_client
-from opsiconfd.config import config, opsi_config
+from opsiconfd.config import config
 from opsiconfd.logging import get_logger
 from opsiconfd.redis import async_redis_client
 from opsiconfd.rest import RESTResponse, rest_api
@@ -39,6 +39,7 @@ from opsiconfd.session import (
 	audit_authentication_event,
 	authenticate,
 	ensure_session,
+	get_admin_groupname,
 	post_authenticate,
 	post_user_authenticate,
 	pre_authenticate,
@@ -310,14 +311,10 @@ async def saml_callback_login(request: Request) -> Response:
 		groups = {mappings.get(role, role) for role in roles}
 		saml_logger.info("SAML roles mapped to groups %s", groups)
 
-		is_admin = (opsi_config.get("groups", "admingroup") or "").lower() in groups
-		if not is_admin:
+		if get_admin_groupname() not in groups:
 			raise RuntimeError(f"Not an admin user {username!r}")
 
-		session.username = username
-		session.user_groups = groups
-		session.is_admin = is_admin
-		session.authenticated = True
+		session.set_user_identity(username=username, groups=groups)
 		session.auth_methods = {AuthenticationMethod.SAML}
 
 		await post_user_authenticate(request.scope)

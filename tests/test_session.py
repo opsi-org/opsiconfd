@@ -10,23 +10,30 @@ session tests
 import time
 import uuid
 from asyncio import sleep
+from collections.abc import Generator
 from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
+from opsi.crypt.hash import hash_password
 from opsi.opsi.service.model.object import (
 	AuditLog,
 	AuditLogAuthentication,
 	AuditLogAuthenticationLogoutReason,
 	AuditLogEventType,
+	OpsiClient,
+	OpsiDepotserver,
+	User,
 )
 from opsi.time import unix_timestamp
 from starlette.datastructures import Headers
 
+from opsiconfd import session as session_module
 from opsiconfd.application import app
 from opsiconfd.auth.const import AuthenticationMethod
+from opsiconfd.auth.shares import resolve_share_path
 from opsiconfd.redis import async_redis_client
-from opsiconfd.session import OPSISession, SessionManager, SessionMiddleware, add_public_paths
+from opsiconfd.session import AccessRole, OPSISession, SessionManager, SessionMiddleware, add_public_paths, get_required_access_role
 from opsiconfd.utils import asyncio_create_task
 
 from .utils import (  # noqa: F401
@@ -38,8 +45,132 @@ from .utils import (  # noqa: F401
 	clean_mysql,
 	clean_redis,
 	get_config,
+	get_opsi_config,
 	test_client,
 )
+
+ACCESS_TEST_PASSWORD = "Secret123!"
+ACCESS_CALLERS = ("anonymous", "client", "agent", "user", "depot", "admin")
+# Method, path, callers with access and the status code they get. All other callers get 401.
+ACCESS_TABLE: tuple[tuple[str, str, tuple[str, ...], int], ...] = (
+	("GET", "/login", ACCESS_CALLERS, 200),
+	("GET", "/auth/authenticated", ACCESS_CALLERS[1:], 200),
+	("PROPFIND", "/dav", ACCESS_CALLERS[1:], 207),
+	("GET", "/admin/addons", ("depot", "admin"), 200),
+	("GET", "/no-such-path", ("depot", "admin"), 404),
+)
+
+
+@pytest.mark.parametrize(
+	"path, expected",
+	(
+		("/", AccessRole.PUBLIC),
+		("/auth/login", AccessRole.PUBLIC),
+		("/auth/login/x", AccessRole.PUBLIC),
+		("/static/x.css", AccessRole.PUBLIC),
+		# Public paths match whole path segments only
+		("/auth/loginx", AccessRole.AUTHENTICATED),
+		("/staticx", AccessRole.ADMIN),
+		("/auth/authenticated", AccessRole.AUTHENTICATED),
+		("/rpc", AccessRole.AUTHENTICATED),
+		("/messagebus/v1", AccessRole.AUTHENTICATED),
+		("/file-transfer/x", AccessRole.AUTHENTICATED),
+		("/admin", AccessRole.ADMIN),
+		("/addons/test1", AccessRole.ADMIN),
+		("/no-such-path", AccessRole.ADMIN),
+		("", AccessRole.ADMIN),
+		# Shares
+		("/public/x", AccessRole.PUBLIC),
+		("/dav/public/x", AccessRole.PUBLIC),
+		("/depot/x", AccessRole.AUTHENTICATED),
+		("/dav/repository/x", AccessRole.AUTHENTICATED),
+		("/dav", AccessRole.AUTHENTICATED),
+		("/dav/no-such-share", AccessRole.ADMIN),
+	),
+)
+def test_get_required_access_role(path: str, expected: AccessRole) -> None:
+	assert get_required_access_role(path, ["/auth/login", "/static"], resolve_share_path(path)) == expected
+
+
+def test_get_required_access_role_share_overrides_public_path() -> None:
+	assert get_required_access_role("/depot/x", ["/depot"], resolve_share_path("/depot/x")) == AccessRole.AUTHENTICATED
+
+
+@pytest.mark.parametrize(
+	"name, expected",
+	(
+		("ACCESS_ROLE_PUBLIC", AccessRole.PUBLIC),
+		("ACCESS_ROLE_AUTHENTICATED", AccessRole.AUTHENTICATED),
+		("ACCESS_ROLE_ADMIN", AccessRole.ADMIN),
+	),
+)
+def test_deprecated_access_role_constants(name: str, expected: AccessRole) -> None:
+	with pytest.warns(DeprecationWarning, match=f"{name} is deprecated, use AccessRole.{expected.name} instead"):
+		assert getattr(session_module, name) is expected
+
+
+@pytest.fixture
+def access_callers(backend: UnprotectedBackend) -> Generator[dict[str, tuple[str, str] | None]]:  # noqa: F811
+	client = OpsiClient(id="access-client.opsi.test", opsiHostKey="af521906af3c4666bed30a1774639ff8")
+	depot = OpsiDepotserver(id="access-depot.opsi.test", opsiHostKey="3d58924c50167a2ec547de0976855861")
+	backend.host_createObjects([client, depot])
+	users = {"agent": ["{agent}"], "user": ["other-group"]}
+	backend.user_createObjects(
+		[User(id=f"access_{name}", passwordHash=hash_password(ACCESS_TEST_PASSWORD), groups=groups) for name, groups in users.items()]
+	)
+	assert client.opsiHostKey and depot.opsiHostKey
+	# Allow users that are neither in the admin nor in the read-only group to connect
+	with get_config({"auth_allowed_groups": []}):
+		yield {
+			"anonymous": None,
+			"client": (client.id, client.opsiHostKey),
+			"agent": ("access_agent", ACCESS_TEST_PASSWORD),
+			"user": ("access_user", ACCESS_TEST_PASSWORD),
+			"depot": (depot.id, depot.opsiHostKey),
+			"admin": (ADMIN_USER, ADMIN_PASS),
+		}
+
+
+@pytest.mark.parametrize("caller", ACCESS_CALLERS)
+def test_access_by_caller(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	access_callers: dict[str, tuple[str, str] | None],
+	caller: str,
+) -> None:
+	test_client.reset_cookies()
+	test_client.auth = access_callers[caller] or ("", "")
+	for method, path, allowed_callers, status_code in ACCESS_TABLE:
+		res = test_client.request(method=method, url=path)
+		assert res.status_code == (status_code if caller in allowed_callers else 401), f"{method} {path}"
+
+
+def test_session_set_identity_replaces_previous_identity() -> None:
+	with get_opsi_config(
+		[
+			{"category": "groups", "config": "admingroup", "value": "opsi-admin-group"},
+			{"category": "groups", "config": "readonly", "value": "opsi-readonly-group"},
+		]
+	):
+		session = OPSISession(client_addr="172.10.11.12")
+
+		session.set_user_identity(username="user1", groups={"opsi-admin-group", "opsi-readonly-group", "other"})
+		assert session.authenticated
+		assert (session.username, session.user_type) == ("user1", "user")
+		assert (session.is_admin, session.is_read_only, session.is_agent) == (True, True, False)
+
+		session.set_host_identity(host_id="client1.opsi.test", host_type="OpsiClient")
+		assert session.authenticated
+		assert (session.username, session.user_type) == ("client1.opsi.test", "client")
+		assert (session.is_admin, session.is_read_only, session.is_agent) == (False, False, False)
+		assert session.user_groups == set()
+
+		session.set_host_identity(host_id="depot1.opsi.test", host_type="OpsiDepotserver")
+		assert (session.user_type, session.is_admin) == ("depot", True)
+
+		session.set_user_identity(username="agent1", groups={"other"}, is_agent=True)
+		assert (session.username, session.user_type) == ("agent1", "agent")
+		assert (session.host_id, session.host_type) == (None, None)
+		assert (session.is_admin, session.is_read_only, session.is_agent) == (False, False, True)
 
 
 def test_add_public_paths_registers_paths_idempotently() -> None:

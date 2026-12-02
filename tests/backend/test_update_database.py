@@ -518,3 +518,60 @@ def test_update_database_audit_log_without_host_id() -> None:
 		finally:
 			with mysql.session() as session:
 				session.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+def check_product_on_client_cache_columns(mysql: MySQLConnection) -> None:
+	with mysql.session() as session:
+		columns = {row[0]: (row[1], row[2], row[4]) for row in session.execute("SHOW COLUMNS FROM `PRODUCT_ON_CLIENT`").fetchall()}
+		for column, size in (("cacheRequest", 16), ("cacheStatus", 16), ("cacheVersion", 64), ("cacheInfo", 255)):
+			# Type, nullable, default
+			assert columns[column] == (f"varchar({size})", "YES", None)
+		indexes = session.execute(
+			"SHOW INDEX FROM `PRODUCT_ON_CLIENT` WHERE `Key_name` = 'index_product_on_client_cacheRequest'"
+		).fetchall()
+		assert [index[4] for index in indexes] == ["cacheRequest"]
+
+
+def test_update_database_product_on_client_cache_attributes_upgrade() -> None:
+	# PRODUCT_ON_CLIENT created by versions before schema version 29 has no cache columns
+	database = "opsiupgradetest"
+	mysql = MySQLConnection()
+	mysql.database = database
+
+	with mysql.connection():
+		with mysql.session() as session:
+			session.execute(f"DROP DATABASE IF EXISTS `{database}`")
+			session.execute(f"CREATE DATABASE IF NOT EXISTS `{database}`")
+			session.execute(f"USE `{database}`")
+			session.execute(CREATE_TABLES_SQL)
+			assert not session.execute("SHOW COLUMNS FROM `PRODUCT_ON_CLIENT` LIKE 'cacheRequest'").fetchone()
+
+		try:
+			update_database(mysql)
+			check_product_on_client_cache_columns(mysql)
+
+			# A second run must not fail on the existing columns and index
+			update_database(mysql, force=True)
+			check_product_on_client_cache_columns(mysql)
+		finally:
+			with mysql.session() as session:
+				session.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+def test_update_database_product_on_client_cache_attributes_fresh() -> None:
+	database = "opsiupgradetest"
+	mysql = MySQLConnection()
+	mysql.database = database
+
+	with mysql.connection():
+		with mysql.session() as session:
+			session.execute(f"DROP DATABASE IF EXISTS `{database}`")
+			session.execute(f"CREATE DATABASE IF NOT EXISTS `{database}`")
+			session.execute(f"USE `{database}`")
+
+		try:
+			update_database(mysql)
+			check_product_on_client_cache_columns(mysql)
+		finally:
+			with mysql.session() as session:
+				session.execute(f"DROP DATABASE IF EXISTS `{database}`")

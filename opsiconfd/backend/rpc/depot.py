@@ -37,7 +37,7 @@ from opsi.exception import (
 )
 from opsi.logging import log_context
 from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
-from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnDepot, ProductProperty, ProductPropertyState
+from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnClient, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
@@ -1209,9 +1209,41 @@ class DepotserverPackageManager:
 					shutil.rmtree(product_boot_path)
 
 			self.backend.productOnDepot_deleteObjects(product_on_depot)
+			self._reset_cache_requests(product_id, client_ids)
 		except Exception as err:
 			logger.error(err, exc_info=True)
 			raise BackendError(f"Failed to uninstall product '{product_id}' on depot '{self._depot_id}': {err}") from err
+
+	def _reset_cache_requests(self, product_id: str, client_ids: list[str]) -> None:
+		"""
+		Reset pending pre-cache requests for a product that has been removed from the depot.
+
+		The product is gone, so the request cannot be fulfilled any more. A pending request does not prevent the removal.
+		This is a cleanup after the package has been removed, errors must not fail the removal.
+		"""
+		if not client_ids:
+			return
+		try:
+			product_on_clients = self.backend.productOnClient_getObjects(
+				attributes=["cacheRequest"], productId=product_id, clientId=client_ids, cacheRequest="cache"
+			)
+			if not product_on_clients:
+				return
+			logger.notice("Resetting pre-cache request of product '%s' on %d clients", product_id, len(product_on_clients))
+			# Only the request is written, an update with the complete objects could overwrite newer values of other attributes
+			self.backend.productOnClient_updateObjects(
+				[
+					ProductOnClient(
+						productId=product_on_client.productId,
+						productType=product_on_client.productType,
+						clientId=product_on_client.clientId,
+						cacheRequest="none",
+					)
+					for product_on_client in product_on_clients
+				]
+			)
+		except Exception as err:
+			logger.error("Failed to reset pre-cache requests of product '%s': %s", product_id, err, exc_info=True)
 
 	def check_dependencies(self, opsi_package: OpsiPackage) -> None:
 		for dependency in opsi_package.package_dependencies:

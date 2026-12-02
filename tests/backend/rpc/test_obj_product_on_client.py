@@ -8,6 +8,7 @@ test opsiconfd.backend.rpc.obj_product
 """
 
 from pprint import pprint
+from typing import Any
 
 import pytest
 from opsi.opsi.service.model.object import (
@@ -1032,3 +1033,57 @@ def test_product_on_client_purge_not_on_depot_admin_only(
 	res = test_client.post("/rpc", json=rpc).json()
 	assert "error" not in res
 	assert backend.productOnClient_getObjects(clientId=client.id) == []
+
+
+def test_product_on_client_cache_attributes(backend: UnprotectedBackend) -> None:  # noqa: F811
+	client = OpsiClient(id="test-cache-attributes-client.opsi.test")
+	backend.host_createObjects([client])
+
+	def product_on_client(**attributes: Any) -> ProductOnClient:
+		return ProductOnClient(productId="test-cache-product", productType="LocalbootProduct", clientId=client.id, **attributes)
+
+	backend.productOnClient_createObjects(
+		[product_on_client(actionProgress="keep", cacheRequest="cache", cacheStatus="caching", cacheVersion="1.0-1", cacheInfo="info")]
+	)
+
+	def get() -> ProductOnClient:
+		product_on_clients = backend.productOnClient_getObjects(clientId=client.id)
+		assert len(product_on_clients) == 1
+		return product_on_clients[0]
+
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "caching", "1.0-1", "info")
+
+	# Attributes that are not given or None stay unchanged
+	backend.productOnClient_updateObjects([product_on_client(actionProgress="changed")])
+	poc = get()
+	assert poc.actionProgress == "changed"
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "caching", "1.0-1", "info")
+
+	# An empty string is a value
+	backend.productOnClient_updateObjects([product_on_client(cacheStatus="cached", cacheInfo="")])
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "cached", "1.0-1", "")
+	assert poc.actionProgress == "changed"
+
+	assert [p.clientId for p in backend.productOnClient_getObjects(cacheRequest="cache")] == [client.id]
+	assert backend.productOnClient_getObjects(cacheRequest="none") == []
+	poc = backend.productOnClient_getObjects(attributes=["cacheStatus"], clientId=client.id)[0]
+	assert poc.cacheStatus == "cached"
+	assert poc.cacheVersion is None
+
+	# The object is replaced, attributes that are not given are reset
+	backend.productOnClient_insertObject(product_on_client(cacheStatus="failed"))
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, "failed", None, None)
+
+
+def test_product_on_client_cache_attributes_are_not_required(backend: UnprotectedBackend) -> None:  # noqa: F811
+	# Data of a client that does not know the cache attributes
+	client = OpsiClient(id="test-cache-attributes-old-client.opsi.test")
+	backend.host_createObjects([client])
+	backend.productOnClient_createObjects(
+		[{"type": "ProductOnClient", "productId": "test-cache-product", "productType": "LocalbootProduct", "clientId": client.id}]
+	)
+	poc = backend.productOnClient_getObjects(clientId=client.id)[0]
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)

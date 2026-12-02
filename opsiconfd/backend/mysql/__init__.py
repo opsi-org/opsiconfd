@@ -205,7 +205,7 @@ class MySQLConnection:
 	}
 	record_separator = "␞"
 
-	schema_version = 28
+	schema_version = 29
 
 	def __init__(self) -> None:
 		self.address = "localhost"

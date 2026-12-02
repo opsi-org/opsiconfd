@@ -14,9 +14,11 @@ import contextvars
 import io
 import os
 import socket
+import struct
 import sys
 import time
 import types
+import zlib
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from queue import Empty, Queue
@@ -253,6 +255,7 @@ def delete_mysql_data() -> None:
 		"PRODUCT_PROPERTY_STATE",
 		"PRODUCT_PROPERTY_VALUE",
 		"PRODUCT_DEPENDENCY",
+		"PRODUCT_ICON",
 		"PRODUCT",
 		"SOFTWARE",
 		"HOST",
@@ -418,6 +421,21 @@ def get_product_ordering_jsonrpc(client: OpsiconfdTestClient, depot_id: str) -> 
 	res = client.post("/rpc", auth=(ADMIN_USER, ADMIN_PASS), json=rpc)
 	res.raise_for_status()
 	return res.json()["result"]
+
+
+def make_png(size: int = 256, shade: int = 0) -> bytes:
+	"""Create a valid square PNG image, `shade` makes the image data (and its hash) differ."""
+
+	def chunk(chunk_type: bytes, body: bytes = b"") -> bytes:
+		return struct.pack(">I", len(body)) + chunk_type + body + struct.pack(">I", zlib.crc32(chunk_type + body))
+
+	row = b"\x00" + bytes([shade]) * size * 4
+	return (
+		b"\x89PNG\r\n\x1a\n"
+		+ chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+		+ chunk(b"IDAT", zlib.compress(row * size))
+		+ chunk(b"IEND")
+	)
 
 
 def get_dummy_products(count: int) -> list[dict[str, Any]]:

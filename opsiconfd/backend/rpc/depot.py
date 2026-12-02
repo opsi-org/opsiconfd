@@ -41,7 +41,7 @@ from opsi.exception import (
 )
 from opsi.logging import log_context
 from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
-from opsi.opsi.service.model.object import Product, ProductOnDepot, ProductProperty, ProductPropertyState
+from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
@@ -161,9 +161,15 @@ class DirectoryReplacement:
 
 	The new data is staged next to the target directory and swapped in with `replace`.
 	The previous data is kept until the context exits without an error and is restored otherwise.
+	A target that did not exist before the replacement is removed again on error.
 
-	Attributes:
-		target: The directory to replace.
+	Attributes
+	----------
+	target : Path
+		The directory to replace.
+
+	restore_failed : bool
+		True if the context exited with an error and the previous state of the target could not be restored.
 	"""
 
 	def __init__(self, target: Path) -> None:
@@ -172,8 +178,10 @@ class DirectoryReplacement:
 			target: The directory to replace.
 		"""
 		self.target = target
+		self.restore_failed = False
 		self._staging_dir = target.with_name(f".{target.name}.new")
 		self._backup_dir = target.with_name(f".{target.name}.old")
+		self._created = False
 
 	def __enter__(self) -> Self:
 		"""Remove leftovers of an interrupted installation."""
@@ -191,6 +199,7 @@ class DirectoryReplacement:
 		# Moving to the staging directory may copy the data if it is on another file system.
 		# This does not affect the target, the final swap is a rename.
 		shutil.move(new_data, self._staging_dir)
+		self._created = not self.target.exists()
 		replace_directory(self._staging_dir, self.target, self._backup_dir)
 
 	def remove(self) -> None:
@@ -199,17 +208,22 @@ class DirectoryReplacement:
 			os.rename(self.target, self._backup_dir)
 
 	def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
-		"""Discard the previous data on success, restore it on error."""
-		if exc_type is None or not self._backup_dir.exists():
+		"""Discard the previous data on success, restore the previous state of the target on error."""
+		if exc_type is None:
 			shutil.rmtree(self._staging_dir, ignore_errors=True)
 			shutil.rmtree(self._backup_dir, ignore_errors=True)
 			return
 
-		logger.warning("Installation error. Restoring previous directory '%s'", self.target)
 		try:
-			replace_directory(self._backup_dir, self.target, self._staging_dir)
+			if self._backup_dir.exists():
+				logger.warning("Installation error. Restoring previous directory '%s'", self.target)
+				replace_directory(self._backup_dir, self.target, self._staging_dir)
+			elif self._created and self.target.exists():
+				logger.warning("Installation error. Removing new directory '%s'", self.target)
+				shutil.rmtree(self.target)
 		except Exception as err:
 			logger.error("Failed to restore directory '%s': %s", self.target, err, exc_info=True)
+			self.restore_failed = True
 			return
 		shutil.rmtree(self._staging_dir, ignore_errors=True)
 
@@ -715,7 +729,10 @@ class DepotserverPackageManager:
 				yield opsi_package, temp_unpack_dir
 
 		@contextmanager
-		def lock_product(product: Product, depot_id: str, force_installation: bool) -> Generator[ProductOnDepot]:
+		def lock_product(
+			product: Product, depot_id: str, force_installation: bool, directories: tuple[DirectoryReplacement, ...]
+		) -> Generator[ProductOnDepot]:
+			"""Lock the product on the depot during the installation and roll it back on error."""
 			product_id = product.getId()
 			logger.debug("Checking for locked product '%s' on depot '%s'", product_id, depot_id)
 			product_on_depots = self.backend.productOnDepot_getObjects(depotId=depot_id, productId=product_id)
@@ -729,6 +746,9 @@ class DepotserverPackageManager:
 					logger.warning("Installation of locked product forced")
 			except IndexError:
 				pass
+
+			previous_product_on_depot = product_on_depots[0] if product_on_depots else None
+			previous_property_states = self.backend.productPropertyState_getObjects(productId=product_id, objectId=depot_id)
 
 			logger.notice("Locking product '%s' on depot '%s'", product_id, depot_id)
 			product_on_depot = ProductOnDepot(
@@ -745,7 +765,22 @@ class DepotserverPackageManager:
 			try:
 				yield product_on_depot
 			except Exception:
-				logger.warning("Installation error. Not unlocking product '%s' on depot '%s'.", product_id, depot_id)
+				# The directories are exited before this handler runs, so the result of their restore is known here.
+				if any(directory.restore_failed for directory in directories):
+					logger.warning(
+						"Installation error. Files could not be restored, not unlocking product '%s' on depot '%s'.", product_id, depot_id
+					)
+					raise
+				try:
+					roll_back_product_on_depot(product_on_depot, previous_product_on_depot, previous_property_states)
+				except Exception as err:
+					logger.error(
+						"Failed to roll back product '%s' on depot '%s', product remains locked: %s",
+						product_id,
+						depot_id,
+						err,
+						exc_info=True,
+					)
 				raise
 
 			logger.notice(
@@ -786,6 +821,64 @@ class DepotserverPackageManager:
 
 			if delete_products:
 				self.backend.product_deleteObjects(delete_products)
+
+		def roll_back_product_on_depot(
+			product_on_depot: ProductOnDepot,
+			previous_product_on_depot: ProductOnDepot | None,
+			previous_property_states: list[ProductPropertyState],
+		) -> None:
+			"""Restore the product on the depot and its property states as they were before the installation."""
+			product_id = product_on_depot.getProductId()
+			depot_id = product_on_depot.getDepotId()
+			logger.notice("Installation error. Rolling back product '%s' on depot '%s'", product_id, depot_id)
+			if previous_product_on_depot:
+				self.backend.productOnDepot_createObjects(previous_product_on_depot)
+			else:
+				self.backend.productOnDepot_deleteObjects(product_on_depot)
+
+			property_states = self.backend.productPropertyState_getObjects(productId=product_id, objectId=depot_id)
+			if property_states:
+				self.backend.productPropertyState_deleteObjects(property_states)
+			if previous_property_states:
+				self.backend.productPropertyState_createObjects(previous_property_states)
+
+			# Removes the product version of the failed installation if no other depot uses it
+			clean_up_products(product_id)
+
+		def update_product_icons(product: Product, product_icons: list[ProductIcon]) -> None:
+			# Icons are optional, a failure must never abort the installation of the package.
+			try:
+				if not self.backend.get_method_interface("productIcon_createObjects"):
+					if product_icons:
+						logger.warning("The config server does not support product icons, ignoring the icon of product %s", product)
+					return
+
+				current_icons = {
+					icon.getIdent(): icon
+					for icon in self.backend.productIcon_getObjects(
+						attributes=["hash"],
+						productId=product.getId(),
+						productVersion=product.getProductVersion(),
+						packageVersion=product.getPackageVersion(),
+					)
+				}
+				new_icons = {icon.getIdent(): icon for icon in product_icons}
+
+				obsolete_icons = [icon for ident, icon in current_icons.items() if ident not in new_icons]
+				if obsolete_icons:
+					logger.info("Deleting icons of product %s that are not part of the package: %s", product, obsolete_icons)
+					self.backend.productIcon_deleteObjects(obsolete_icons)
+
+				changed_icons = [
+					icon
+					for ident, icon in new_icons.items()
+					if ident not in current_icons or current_icons[ident].getHash() != icon.getHash()
+				]
+				if changed_icons:
+					logger.info("Storing icons of product %s: %s", product, changed_icons)
+					self.backend.productIcon_createObjects(changed_icons)
+			except Exception as err:
+				logger.warning("Failed to update the icons of product %s: %s", product, err, exc_info=True)
 
 		def clean_up_product_property_states(
 			product_properties: list[ProductProperty], depot_id: str, product_on_depot: ProductOnDepot
@@ -944,10 +1037,12 @@ class DepotserverPackageManager:
 					product_path = Path(DEPOT_DIR) / product_id
 					product_boot_path = Path(PRODUCT_BOOT_DIR) / product_id
 
+					client_data = DirectoryReplacement(product_path)
+					boot_data = DirectoryReplacement(product_boot_path)
 					with (
-						lock_product(product, self._depot_id, force) as product_on_depot,
-						DirectoryReplacement(product_path) as client_data,
-						DirectoryReplacement(product_boot_path) as boot_data,
+						lock_product(product, self._depot_id, force, (client_data, boot_data)) as product_on_depot,
+						client_data,
+						boot_data,
 					):
 						logger.info("Checking package dependencies")
 						self.check_dependencies(opsi_package)
@@ -1076,13 +1171,8 @@ class DepotserverPackageManager:
 										)
 							self.backend.productPropertyState_createObjects(product_property_states)
 
-						logger.debug("Updating installation time of product %r on depot %r", product_id, self._depot_id)
-						self.backend.productOnDepot_updateInstallationTime(
-							productId=product_id,
-							productVersion=product.getProductVersion(),
-							packageVersion=product.getPackageVersion(),
-							depotId=self._depot_id,
-						)
+							logger.info("Updating icons of product %s", product)
+							update_product_icons(product, opsi_package.product_icons)
 
 						if product.getType() == "NetbootProduct":
 							logger.debug("Not creating package content file for NetbootProduct")
@@ -1092,6 +1182,15 @@ class DepotserverPackageManager:
 							# Symlinks are currently not supported on client side
 							create_package_content_file(product_path, links_as_links=False)
 						set_rights(product_path)
+
+						# Last step, the installation time is not restored if the installation is rolled back
+						logger.debug("Updating installation time of product %r on depot %r", product_id, self._depot_id)
+						self.backend.productOnDepot_updateInstallationTime(
+							productId=product_id,
+							productVersion=product.getProductVersion(),
+							packageVersion=product.getPackageVersion(),
+							depotId=self._depot_id,
+						)
 
 				clean_up_products(product_on_depot.productId)
 				clean_up_product_property_states(product_properties, self._depot_id, product_on_depot)

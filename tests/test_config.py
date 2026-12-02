@@ -445,6 +445,22 @@ def test_disabled_features(test_client: OpsiconfdTestClient) -> None:  # noqa: F
 		assert res.status_code == 404
 
 
+@pytest.mark.parametrize(
+	"args, expected",
+	[
+		([], None),
+		(["--set-depot-user-password"], True),
+		(["--set-depot-user-password", "secret123"], "secret123"),
+		(["--set-depot-user-password", ""], ""),
+	],
+)
+def test_set_depot_user_password_arg(args: list[str], expected: bool | str | None) -> None:
+	"""Parse the optional depot password with the production setup parser."""
+	with patch.multiple(opsiconfd_config, _parser=None, _sub_command="setup", _pytest=False):
+		conf = opsiconfd_config.get_parser().parse_args(args, config_file_contents="", env_vars={})
+		assert conf.set_depot_user_password == expected
+
+
 def test_mask_secrets() -> None:
 	conf = {
 		"ssl_server_key_passphrase": "my_passphrase",

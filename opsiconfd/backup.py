@@ -49,6 +49,7 @@ OBJECT_CLASSES = (
 	"Product",
 	"ProductProperty",
 	"ProductDependency",
+	"ProductIcon",
 	"ProductOnDepot",
 	"ProductOnClient",
 	"ProductPropertyState",

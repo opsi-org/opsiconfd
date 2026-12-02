@@ -20,8 +20,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from opsi.opsi.service.model.object import LocalbootProduct, ProductIcon
 
 from opsiconfd.application import NormalState, app
+from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.backend.mysql import MySQLConnection
 from opsiconfd.backup import create_backup, get_config_files, restore_backup
 from opsiconfd.main.backup import backup_extract_main, backup_main, restore_main
@@ -30,7 +32,7 @@ from .test_application import (  # noqa: F401
 	AppStateReaderThread,
 	app_state_reader,
 )
-from .utils import Config, clean_redis, config, get_config, get_opsi_config  # noqa: F401
+from .utils import Config, clean_redis, config, get_config, get_opsi_config, make_png  # noqa: F401
 
 
 @pytest.mark.parametrize(
@@ -200,8 +202,23 @@ def test_restore_backup(app_state_reader: AppStateReaderThread) -> None:  # noqa
 
 		print("Create backup", datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S"))
 
+		backend = get_unprotected_backend()
+		backend.product_createObjects(LocalbootProduct(id="icon-backup-test", productVersion="1.0", packageVersion="1"))
+		backend.productIcon_createObjects(
+			ProductIcon(
+				productId="icon-backup-test",
+				productVersion="1.0",
+				packageVersion="1",
+				variant="default",
+				mediaType="image/png",
+				data=make_png(),
+			)
+		)
+
 		with get_config({"add_config_files": []}):
 			backup = create_backup(config_files=False, redis_data=False)
+		assert [icon["productId"] for icon in backup["objects"]["ProductIcon"]] == ["icon-backup-test"]
+		assert backup["objects"]["ProductIcon"][0]["data"]
 
 		print("Drop database", datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S"))
 		with mysql.session() as session:

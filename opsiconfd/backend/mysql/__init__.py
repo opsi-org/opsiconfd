@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from opsi.opsi.service.model.object import (
 	OBJECT_CLASSES,
 	BaseObject,
 	BaseObjectT,
+	ProductIcon,
 	get_ident_attributes,
 	get_object_type,
 	get_possible_class_attributes,
@@ -82,6 +84,20 @@ def split_values_on_comma(values: str | None) -> list[str]:
 
 def join_values_with_comma(values: list[str]) -> str:
 	return ",".join(v.strip() for v in values)
+
+
+def encode_binary_value(value: bytes | bytearray | str | None) -> str | None:
+	"""Convert binary database content to the Base64 string used in objects."""
+	if isinstance(value, (bytes, bytearray)):
+		return b64encode(value).decode("ascii")
+	return value
+
+
+def decode_binary_value(value: str | bytes | None) -> bytes | None:
+	"""Convert the Base64 string used in objects to binary database content."""
+	if isinstance(value, str):
+		return b64decode(value, validate=True)
+	return value
 
 
 class MySQLSession(Session):
@@ -189,7 +205,7 @@ class MySQLConnection:
 	}
 	record_separator = "␞"
 
-	schema_version = 27
+	schema_version = 28
 
 	def __init__(self) -> None:
 		self.address = "localhost"
@@ -578,6 +594,11 @@ class MySQLConnection:
 	def get_columns(
 		self, tables: list[str], ace: list[RPCACE], attributes: list[str] | tuple[str, ...] | None = None
 	) -> dict[str, ColumnInfo]:
+		"""Build the column info for the given tables.
+
+		The client id column used for "self" ACEs is taken from the first table,
+		so the table holding the client id must be listed first.
+		"""
 		res: dict[str, ColumnInfo] = {}
 		first_table = tables[0]
 		client_id_column = self._client_id_column.get(first_table)
@@ -726,6 +747,8 @@ class MySQLConnection:
 				conversions[name] = loads
 			elif name == "groups":
 				conversions[name] = split_values_on_comma
+			elif name == "data" and issubclass(object_type, ProductIcon):
+				conversions[name] = encode_binary_value
 		return conversions
 
 	@lru_cache  # noqa: B019 - MySQLConnection instances are long-lived, no memory leak.
@@ -737,6 +760,8 @@ class MySQLConnection:
 				conversions[name] = dumps
 			elif name == "groups":
 				conversions[name] = join_values_with_comma
+			elif name == "data" and issubclass(object_type, ProductIcon):
+				conversions[name] = decode_binary_value
 		return conversions
 
 	@overload

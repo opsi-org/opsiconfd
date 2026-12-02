@@ -46,6 +46,7 @@ from opsiconfd.backend.rpc.obj_license_pool import RPCLicensePoolMixin
 from opsiconfd.backend.rpc.obj_object_to_group import RPCObjectToGroupMixin
 from opsiconfd.backend.rpc.obj_product import RPCProductMixin
 from opsiconfd.backend.rpc.obj_product_dependency import RPCProductDependencyMixin
+from opsiconfd.backend.rpc.obj_product_icon import RPCProductIconMixin
 from opsiconfd.backend.rpc.obj_product_on_client import RPCProductOnClientMixin
 from opsiconfd.backend.rpc.obj_product_on_depot import RPCProductOnDepotMixin
 from opsiconfd.backend.rpc.obj_product_property import RPCProductPropertyMixin
@@ -57,6 +58,7 @@ from opsiconfd.backend.rpc.opsipxeconfd import RPCOpsiPXEConfdControlMixin
 
 if TYPE_CHECKING:
 	from opsiconfd.application import OpsiconfdApp
+	from opsiconfd.backend.rpc import MethodInterface
 
 	from ..auth import RPCACE
 	from ..mysql import MySQLConnection
@@ -74,6 +76,7 @@ class BackendProtocol(
 	RPCObjectToGroupMixin,
 	RPCProductMixin,
 	RPCProductDependencyMixin,
+	RPCProductIconMixin,
 	RPCProductPropertyMixin,
 	RPCProductPropertyStateMixin,
 	RPCProductOnDepotMixin,
@@ -140,6 +143,8 @@ class BackendProtocol(
 
 	def _get_client_id(self) -> str | None: ...
 
+	def _filter_client_ids_by_acl(self, method: str, client_ids: list[str]) -> list[str]: ...
+
 	def _module_available(self, module: str) -> bool: ...
 
 	def _assert_module(self, module: str) -> None: ...
@@ -149,5 +154,7 @@ class BackendProtocol(
 	def _get_responsible_depot_id(self, client_id: str) -> str | None: ...
 
 	def get_interface(self) -> list[dict[str, Any]]: ...
+
+	def get_method_interface(self, method: str) -> MethodInterface | None: ...
 
 	def _send_messagebus_event(self, event: str, data: dict[str, Any]) -> None: ...

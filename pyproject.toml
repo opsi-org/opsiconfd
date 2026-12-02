@@ -1,6 +1,6 @@
 [project]
 name = "opsiconfd"
-version = "4.3.63.3"
+version = "4.3.65.2"
 description = "OPSI configuration service"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -56,7 +56,7 @@ dependencies = [
 	"pydantic-extra-types>=2.10.6",
 	"argon2-cffi>=25.1.0",
 	"ldap3>=2.9.1",
-	"python-opsi>=4.3.35.0",
+	"python-opsi>=4.3.36.3",
 	"pysaml2>=7.5.5",
 ]
 

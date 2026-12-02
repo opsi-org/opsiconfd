@@ -180,6 +180,24 @@ CREATE TABLE IF NOT EXISTS `PRODUCT_DEPENDENCY` (
 		ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
+CREATE TABLE IF NOT EXISTS `PRODUCT_ICON` (
+	`productId` varchar(255) NOT NULL,
+	`productVersion` varchar(32) NOT NULL,
+	`packageVersion` varchar(16) NOT NULL,
+	`variant` varchar(64) NOT NULL,
+	`mediaType` varchar(100) NOT NULL,
+	`width` int(11) DEFAULT NULL,
+	`height` int(11) DEFAULT NULL,
+	`size` int(11) NOT NULL,
+	`hash` varchar(64) NOT NULL,
+	`data` mediumblob NOT NULL,
+	PRIMARY KEY (`productId`,`productVersion`,`packageVersion`,`variant`,`mediaType`),
+	KEY `index_product_icon_hash` (`hash`),
+	FOREIGN KEY (`productId`, `productVersion`, `packageVersion`)
+		REFERENCES `PRODUCT` (`productId`, `productVersion`, `packageVersion`)
+		ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
 CREATE TABLE IF NOT EXISTS `PRODUCT_ID_TO_LICENSE_POOL` (
 	`licensePoolId` varchar(100) NOT NULL,
 	`productId` varchar(255) NOT NULL,
@@ -1545,5 +1563,8 @@ def update_database(mysql: MySQLConnection, force: bool = False) -> None:
 		if "description" not in mysql.tables["USER"]:
 			logger.info("Adding column 'description' on table USER.")
 			session.execute("ALTER TABLE `USER` ADD `description` varchar(255) DEFAULT NULL")
+
+		# schema_version 28
+		# PRODUCT_ICON added
 
 		# Be sure to update MySQLConnection.schema_version as well when changing this function.

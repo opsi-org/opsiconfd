@@ -7,6 +7,8 @@
 opsiconfd.setup.backend
 """
 
+from __future__ import annotations
+
 import os
 import re
 import string
@@ -17,6 +19,7 @@ from socket import AF_INET, AF_INET6
 from opsi.opsi.service.model.object import OpsiConfigserver
 from rich import print as rich_print
 from rich.prompt import Confirm, Prompt
+from sqlalchemy.exc import OperationalError
 
 from opsiconfd.backend import get_mysql
 from opsiconfd.backend.mysql import MySQLConnection
@@ -42,6 +45,16 @@ from opsiconfd.logging import logger, secret_filter
 from opsiconfd.setup.legacy_file_backend import LegacyFileBackendReader, import_legacy_file_backend
 from opsiconfd.ssl import fetch_server_cert, store_local_server_cert, store_local_server_key
 from opsiconfd.utils import get_primary_ip_interface, get_random_string
+
+
+def _is_mysql_connection_error(error: Exception) -> bool:
+	if not isinstance(error, OperationalError):
+		return False
+	error_code = error.orig.args[0] if error.orig and error.orig.args else None
+	if error_code == 2026:
+		# TLS configuration errors are permanent; only retry interrupted connections.
+		return any(message in str(error.orig).lower() for message in ("unexpected eof", "connection reset", "broken pipe"))
+	return error_code in (1053, 2002, 2003, 2006, 2013, 2055)
 
 
 def setup_mysql_user(root_mysql: MySQLConnection, mysql: MySQLConnection) -> None:
@@ -79,20 +92,16 @@ def setup_mysql_connection(interactive: bool = False, force: bool = False) -> No
 
 	mysql = MySQLConnection()
 	if not force:
-		for _ in range(4):
-			try:
-				with mysql.connection():
-					# OK
-					return
-			except Exception as err:
-				logger.info("Failed to connect to MySQL database: %s", err)
-				error = err
-				if not interactive and "connection refused" in str(err).lower():
-					# MySQL server starting up after upgrade?
-					logger.info("Retry connection in 3 seconds")
-					time.sleep(2.5)
-					continue
-				break
+		try:
+			mysql.connect()
+			return
+		except Exception as err:
+			logger.info("Failed to connect to MySQL database: %s", err)
+			if not interactive and _is_mysql_connection_error(err):
+				raise
+			error = err
+		finally:
+			mysql.disconnect()
 
 	assert error
 	mysql_root = MySQLConnection()
@@ -152,44 +161,66 @@ def setup_mysql_connection(interactive: bool = False, force: bool = False) -> No
 
 
 def setup_mysql(interactive: bool = False, explicit: bool = False, force: bool = False) -> None:
+	"""
+	Set up MySQL, retrying transient failures every 5 seconds for up to 30 seconds.
+
+	Interactive and forced configuration do not retry automatically.
+	"""
+	deadline = time.monotonic() + 30
+	while True:
+		try:
+			_setup_mysql(interactive=interactive, explicit=explicit, force=force)
+			return
+		except OperationalError as err:
+			remaining = deadline - time.monotonic()
+			if interactive or force or not _is_mysql_connection_error(err) or remaining <= 0:
+				raise
+			retry_wait = min(5, remaining)
+			logger.warning("MySQL setup failed: %s (retry in %.1f seconds)", err, retry_wait)
+			time.sleep(retry_wait)
+
+
+def _setup_mysql(interactive: bool, explicit: bool, force: bool) -> None:
 	setup_mysql_connection(interactive=interactive, force=force)
 
 	mysql = MySQLConnection()
-	mysql.upgrade_config_file()
-
-	if interactive and force:
-		rich_print(f"[b]Creating MySQL database {mysql.database!r} on {mysql.address!r}[/b]")
 	try:
-		mysql.connect()
-		create_database(mysql)
-	except Exception as err:
+		mysql.upgrade_config_file()
 		if interactive and force:
-			rich_print(f"[b][red]Failed to create MySQL database: {err}[/red][/b]")
-		raise
-	if interactive and force:
-		rich_print("[b][green]MySQL database created successfully[/green][/b]")
+			rich_print(f"[b]Creating MySQL database {mysql.database!r} on {mysql.address!r}[/b]")
+		try:
+			mysql.connect()
+			create_database(mysql)
+		except Exception as err:
+			if interactive and force:
+				rich_print(f"[b][red]Failed to create MySQL database: {err}[/red][/b]")
+			raise
+		if interactive and force:
+			rich_print("[b][green]MySQL database created successfully[/green][/b]")
 
-	if interactive and force:
-		rich_print("[b]Updating MySQL database[/b]")
-	try:
-		update_database(mysql, force=explicit)
-	except Exception as err:
 		if interactive and force:
-			rich_print(f"[b][red]Failed to update MySQL database: {err}[/red][/b]")
-		raise
-	if interactive and force:
-		rich_print("[b][green]MySQL database updated successfully[/green][/b]")
+			rich_print("[b]Updating MySQL database[/b]")
+		try:
+			update_database(mysql, force=explicit)
+		except Exception as err:
+			if interactive and force:
+				rich_print(f"[b][red]Failed to update MySQL database: {err}[/red][/b]")
+			raise
+		if interactive and force:
+			rich_print("[b][green]MySQL database updated successfully[/green][/b]")
 
-	if interactive and force:
-		rich_print("[b]Cleaning up MySQL database[/b]")
-	try:
-		cleanup_database(mysql)
-	except Exception as err:
 		if interactive and force:
-			rich_print(f"[b][red]Failed to cleanup MySQL database: {err}[/red][/b]")
-		raise
-	if interactive and force:
-		rich_print("[b][green]MySQL database cleaned up successfully[/green][/b]")
+			rich_print("[b]Cleaning up MySQL database[/b]")
+		try:
+			cleanup_database(mysql)
+		except Exception as err:
+			if interactive and force:
+				rich_print(f"[b][red]Failed to cleanup MySQL database: {err}[/red][/b]")
+			raise
+		if interactive and force:
+			rich_print("[b][green]MySQL database cleaned up successfully[/green][/b]")
+	finally:
+		mysql.disconnect()
 
 
 def file_mysql_migration() -> None:

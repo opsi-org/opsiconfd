@@ -1060,11 +1060,21 @@ def test_product_on_client_cache_attributes(backend: UnprotectedBackend) -> None
 	assert poc.actionProgress == "changed"
 	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "caching", "1.0-1", "info")
 
-	# An empty string is a value
-	backend.productOnClient_updateObjects([product_on_client(cacheStatus="cached", cacheInfo="")])
+	backend.productOnClient_updateObjects([product_on_client(cacheStatus="cached", cacheInfo="other info")])
 	poc = get()
-	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "cached", "1.0-1", "")
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "cached", "1.0-1", "other info")
 	assert poc.actionProgress == "changed"
+
+	# An empty string resets an attribute to NULL
+	backend.productOnClient_updateObjects([product_on_client(cacheVersion="", cacheInfo="")])
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "cached", None, None)
+	backend.productOnClient_updateObjects([product_on_client(cacheRequest="", cacheStatus="", cacheVersion="1.0-1")])
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, "1.0-1", None)
+	backend.productOnClient_updateObjects([product_on_client(cacheRequest="cache", cacheStatus="cached", cacheInfo="")])
+	poc = get()
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("cache", "cached", "1.0-1", None)
 
 	assert [p.clientId for p in backend.productOnClient_getObjects(cacheRequest="cache")] == [client.id]
 	assert backend.productOnClient_getObjects(cacheRequest="none") == []
@@ -1076,6 +1086,25 @@ def test_product_on_client_cache_attributes(backend: UnprotectedBackend) -> None
 	backend.productOnClient_insertObject(product_on_client(cacheStatus="failed"))
 	poc = get()
 	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, "failed", None, None)
+
+
+def test_product_on_client_cache_attributes_empty_string_is_stored_as_null_when_inserting(backend: UnprotectedBackend) -> None:  # noqa: F811
+	client = OpsiClient(id="test-cache-attributes-empty-client.opsi.test")
+	backend.host_createObjects([client])
+	attributes: dict[str, Any] = {"cacheRequest": "", "cacheStatus": "", "cacheVersion": "", "cacheInfo": ""}
+	product_on_client = ProductOnClient(productId="test-cache-product-1", productType="LocalbootProduct", clientId=client.id, **attributes)
+	# The bulk insert does not set defaults
+	product_on_client.setDefaults()
+	product_on_client.cacheRequest = product_on_client.cacheStatus = product_on_client.cacheVersion = product_on_client.cacheInfo = ""
+	backend.productOnClient_bulkInsertObjects([product_on_client])  # ty: ignore[invalid-argument-type]
+	backend.productOnClient_createObjects(
+		[ProductOnClient(productId="test-cache-product-2", productType="LocalbootProduct", clientId=client.id, **attributes)]
+	)
+
+	product_on_clients = backend.productOnClient_getObjects(clientId=client.id)
+	assert len(product_on_clients) == 2
+	for poc in product_on_clients:
+		assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
 
 
 def test_product_on_client_cache_attributes_are_not_required(backend: UnprotectedBackend) -> None:  # noqa: F811

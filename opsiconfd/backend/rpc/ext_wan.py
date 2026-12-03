@@ -33,6 +33,9 @@ class RPCExtWANMixin(Protocol):
 		enabled = to_bool(boolean)
 
 		for client_id in to_host_id_list(clientIds):
+			self.configState_create("clientconfig.wan_vpn", client_id, enabled)
+			# Also setting the legacy values for now to maintain compatibility with older opsiclientd versions
+			# TODO: Remove legacy config settings once all clients are using the new WAN/VPN config
 			self.configState_create("opsiclientd.event_gui_startup.active", client_id, not enabled)
 			self.configState_create("opsiclientd.event_gui_startup{user_logged_in}.active", client_id, not enabled)
 			self.configState_create("opsiclientd.event_timer.active", client_id, enabled)

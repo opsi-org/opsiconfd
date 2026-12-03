@@ -1360,10 +1360,8 @@ def test_host_getClients(backend: UnprotectedBackend) -> None:  # noqa: F811
 	configs = [
 		UnicodeConfig(id="clientconfig.depot.id"),
 		BoolConfig(id="clientconfig.smart_cache", defaultValues=[False]),
+		BoolConfig(id="clientconfig.wan_vpn", defaultValues=[False]),
 		BoolConfig(id="opsi.check.enabled", defaultValues=[False]),
-		BoolConfig(id="opsiclientd.event_gui_startup.active", defaultValues=[True]),
-		BoolConfig(id="opsiclientd.event_gui_startup{user_logged_in}.active", defaultValues=[True]),
-		BoolConfig(id="opsiclientd.event_timer.active", defaultValues=[False]),
 		BoolConfig(id="opsiclientd.event_on_shutdown.active", defaultValues=[False]),
 		UnicodeConfig(id="clientconfig.uefinetbootlabel"),
 	]
@@ -1394,21 +1392,7 @@ def test_host_getClients(backend: UnprotectedBackend) -> None:  # noqa: F811
 	assert client_by_id[client2.id].smart_cache is True
 
 	# Test wan_vpn
-	config_states = [
-		ConfigState(configId="opsiclientd.event_gui_startup.active", objectId=client1.id, values=[True]),
-		ConfigState(configId="opsiclientd.event_gui_startup{user_logged_in}.active", objectId=client1.id, values=[True]),
-		ConfigState(configId="opsiclientd.event_timer.active", objectId=client1.id, values=[True]),
-	]
-	backend.configState_createObjects(config_states)
-	client_by_id = {client.id: client for client in backend.host_getClients()}
-	assert client_by_id[client1.id].wan_vpn is False
-	assert client_by_id[client2.id].wan_vpn is False
-
-	config_states = [
-		ConfigState(configId="opsiclientd.event_gui_startup.active", objectId=client1.id, values=[False]),
-		ConfigState(configId="opsiclientd.event_gui_startup{user_logged_in}.active", objectId=client1.id, values=[False]),
-		ConfigState(configId="opsiclientd.event_timer.active", objectId=client1.id, values=[True]),
-	]
+	config_states = [ConfigState(configId="clientconfig.wan_vpn", objectId=client1.id, values=[True])]
 	backend.configState_createObjects(config_states)
 	client_by_id = {client.id: client for client in backend.host_getClients()}
 	assert client_by_id[client1.id].wan_vpn is True
@@ -1529,6 +1513,7 @@ def test_host_updateClients(backend: UnprotectedBackend) -> None:  # noqa: F811
 
 	assert "opsi.check.enabled" not in config_values  # monitoring is None
 	assert config_values["clientconfig.smart_cache"] is True
+	assert config_values["clientconfig.wan_vpn"] is False
 	assert config_values["opsiclientd.event_gui_startup.active"] is True
 	assert config_values["opsiclientd.event_gui_startup{user_logged_in}.active"] is True
 	assert config_values["opsiclientd.event_timer.active"] is False
@@ -1540,6 +1525,7 @@ def test_host_updateClients(backend: UnprotectedBackend) -> None:  # noqa: F811
 
 	assert config_values["opsi.check.enabled"] is False
 	assert config_values["clientconfig.smart_cache"] is False
+	assert config_values["clientconfig.wan_vpn"] is True
 	assert config_values["opsiclientd.event_gui_startup.active"] is False
 	assert config_values["opsiclientd.event_gui_startup{user_logged_in}.active"] is False
 	assert config_values["opsiclientd.event_timer.active"] is True
@@ -1553,6 +1539,7 @@ def test_host_updateClients(backend: UnprotectedBackend) -> None:  # noqa: F811
 	config_values = {cs.configId: cs.values[0] for cs in config_states}
 
 	assert config_values["clientconfig.smart_cache"] is True
+	assert config_values["clientconfig.wan_vpn"] is False
 	assert config_values["opsiclientd.event_gui_startup.active"] is True
 	assert config_values["opsiclientd.event_gui_startup{user_logged_in}.active"] is True
 	assert config_values["opsiclientd.event_timer.active"] is False

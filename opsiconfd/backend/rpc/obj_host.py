@@ -748,10 +748,8 @@ class RPCHostMixin(Protocol):
 		client_config = self.configState_getValues(
 			config_ids=[
 				"clientconfig.smart_cache",
+				"clientconfig.wan_vpn",
 				"opsi.check.enabled",
-				"opsiclientd.event_gui_startup.active",
-				"opsiclientd.event_gui_startup{user_logged_in}.active",
-				"opsiclientd.event_timer.active",
 				"opsiclientd.event_on_shutdown.active",
 				"clientconfig.uefinetbootlabel",
 			],
@@ -761,11 +759,7 @@ class RPCHostMixin(Protocol):
 		for client_id, config_states in client_config.items():
 			if config_states.get("opsi.check.enabled") == [True]:
 				clients[client_id].monitoring = True
-			if (
-				config_states.get("opsiclientd.event_gui_startup.active") == [False]
-				and config_states.get("opsiclientd.event_gui_startup{user_logged_in}.active") == [False]
-				and config_states.get("opsiclientd.event_timer.active") == [True]
-			):
+			if config_states.get("clientconfig.wan_vpn") == [True]:
 				clients[client_id].wan_vpn = True
 			if config_states.get("opsiclientd.event_on_shutdown.active") == [True]:
 				clients[client_id].install_on_shutdown = True
@@ -864,6 +858,9 @@ class RPCHostMixin(Protocol):
 				# Set WAN/VPN specific configs
 				config_states.extend(
 					[
+						ConfigState(configId="clientconfig.wan_vpn", objectId=client.id, values=[client.wan_vpn]),
+						# Also setting the legacy values for now to maintain compatibility with older opsiclientd versions
+						# TODO: Remove legacy config settings once all clients are using the new WAN/VPN config
 						ConfigState(configId="opsiclientd.event_gui_startup.active", objectId=client.id, values=[not client.wan_vpn]),
 						ConfigState(
 							configId="opsiclientd.event_gui_startup{user_logged_in}.active", objectId=client.id, values=[not client.wan_vpn]

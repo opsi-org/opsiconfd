@@ -11,6 +11,10 @@ command line argument > environment variable > config file value > default value
 In the communication between services (redis, grafana, opsiconfd, ...) the internal urls are used.
 These can be different from the external urls of the services, for example when services are connected via a docker internal network or behind a proxy / load-balancer.
 
+## Messagebus JSON-RPC
+Non-admin connections can send JSON-RPC requests to `service:config:jsonrpc` (or its canonical Configserver channel), where the caller's RPC ACL is enforced.
+Writing directly to the JSON-RPC channel of another depot requires an admin session.
+
 ## workers and executor workers
 JSON-RPC requests will be executed in a asyncio executor pool, because the opsi backend is not async currently.
 Therefore, the maximum of concurrent JSON-RPC requests is limited by the number of workers and the size of the executor pool.

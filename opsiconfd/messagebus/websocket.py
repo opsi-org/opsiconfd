@@ -255,21 +255,23 @@ class MessagebusWebsocket(WebSocketEndpoint):
 			logger.error(err, exc_info=True)
 
 	def _check_channel_access(self, channel: str, operation: Literal["read", "write"]) -> bool:
+		"""Allow client RPC writes only to the Configserver's ACL-protected RPC channel."""
 		if operation not in ("read", "write"):
 			raise ValueError(f"Invalid channel operation {operation!r}")
 
 		channel = check_channel_name(channel)
+		session: OPSISession = self.scope["session"]
 
 		if channel.startswith("session:"):
 			return True
 		if channel == self._user_channel:
 			return True
-		if channel.startswith("service:") and channel.endswith((":messagebus", ":jsonrpc")) and operation == "write":
+		if session.is_admin:
 			return True
-		if self.scope["session"].is_admin:
+		if operation == "write" and channel in ("service:messagebus", get_config_service_channel("service:config:jsonrpc")):
 			return True
 
-		logger.warning("Access to channel %s denied for %s", channel, self.scope["session"].username)
+		logger.warning("Access to channel %s denied for %s", channel, session.username)
 		return False
 
 	async def _get_subscribed_channels(self) -> dict[str, MessageReader]:

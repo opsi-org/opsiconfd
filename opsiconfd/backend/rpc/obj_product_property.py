@@ -34,7 +34,14 @@ class RPCProductPropertyMixin(Protocol):
 		session: MySQLSession | None = None,
 		lock: bool = True,
 	) -> None:
-		query, data = self._mysql.insert_query(table="PRODUCT_PROPERTY", obj=product_property, ace=ace, create=create, set_null=set_null)
+		query, data = self._mysql.insert_query(
+			table="PRODUCT_PROPERTY",
+			obj=product_property,
+			ace=ace,
+			create=create,
+			set_null=set_null,
+			related_write_attributes=("possibleValues", "defaultValues"),
+		)
 		with self._mysql.session(session) as session:  # noqa
 			with (
 				self._mysql.table_lock(session, {"PRODUCT_PROPERTY": "WRITE", "PRODUCT_PROPERTY_VALUE": "WRITE"}) if lock else nullcontext()

@@ -18,7 +18,8 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from opsi.opsi.service.model.object import OpsiClient
+from opsi.exception import OpsiServicePermissionError
+from opsi.opsi.service.model.object import OpsiClient, UnicodeConfig
 from sqlalchemy.event import listen
 
 from opsiconfd import contextvar_client_session
@@ -486,6 +487,62 @@ def test_host_insert_query_respects_self_scope(self_only: bool) -> None:
 		assert insert.startswith("INSERT INTO `HOST` ")
 		assert "`type`" in insert
 		assert "`description` = :description" in duplicate_update
+
+
+@pytest.mark.parametrize("target_id", ("own.opsi.org", "other.opsi.org"))
+def test_host_write_attribute_permissions_apply_to_target(target_id: str) -> None:
+	"""Only ACEs applicable to the target row grant write access to its attributes."""
+	con = MySQLConnection.__new__(MySQLConnection)
+	con.tables = {"HOST": {"hostId": {}, "type": {}, "description": {}}}
+	method = re.compile(".*")
+	ace = [
+		RPCACE(method_re=method, type="self", allowed_attributes={"description"}),
+		RPCACE(method_re=method, type="opsi_client", allowed_attributes={"id"}),
+	]
+	host = OpsiClient(id=target_id, description="New description")
+	token = contextvar_client_session.set(SimpleNamespace(host_id="own.opsi.org"))  # ty: ignore[invalid-argument-type]
+	try:
+		if target_id == "own.opsi.org":
+			query, _ = con.insert_query(table="HOST", obj=host, ace=ace, set_null=False)
+			assert query.startswith("UPDATE `HOST` SET ")
+			assert "`description` = :description" in query
+			assert "`type`" not in query
+		else:
+			with pytest.raises(OpsiServicePermissionError, match="No permission for attribute description"):
+				con.insert_query(table="HOST", obj=host, ace=ace, create=False, set_null=False)
+	finally:
+		contextvar_client_session.reset(token)
+
+
+def test_insert_query_checks_attributes_set_by_defaults() -> None:
+	"""An insert must not write ACL-denied fields populated by model defaults."""
+	con = MySQLConnection.__new__(MySQLConnection)
+	con.tables = {"HOST": {"hostId": {}, "type": {}, "description": {}}}
+	ace = [RPCACE(method_re=re.compile(".*"), type="sys_user", denied_attributes={"description"})]
+	host = OpsiClient(id="client.opsi.org")
+	with pytest.raises(OpsiServicePermissionError, match="No permission for attribute description"):
+		con.insert_query(table="HOST", obj=host, ace=ace)
+
+
+@pytest.mark.parametrize("permitted", (True, False))
+def test_insert_query_checks_related_write_attributes(permitted: bool) -> None:
+	"""A related table write must be authorized even when the parent query is unchanged."""
+	con = MySQLConnection.__new__(MySQLConnection)
+	con.tables = {"CONFIG": {"configId": {}}}
+	config = UnicodeConfig(id="test.config", possibleValues=["value"])
+	related_attrs = ("possibleValues", "defaultValues")
+	ace = [RPCACE(method_re=re.compile(".*"), type="sys_user", allowed_attributes=set(related_attrs if permitted else ("defaultValues",)))]
+	if not permitted:
+		with pytest.raises(OpsiServicePermissionError, match="No permission for attribute possibleValues"):
+			con.insert_query(table="CONFIG", obj=config, ace=ace, create=False, set_null=False, related_write_attributes=related_attrs)
+		return
+
+	query, params = con.insert_query(
+		table="CONFIG", obj=config, ace=ace, create=False, set_null=False, related_write_attributes=related_attrs
+	)
+	assert query == "UPDATE `CONFIG` SET `configId` = `configId` WHERE `configId` = :id"
+	assert params["id"] == "test.config"
+	assert params["possibleValues"] == ["value"]
 
 
 @pytest.mark.parametrize("filter", ({}, {"hostId": "client1.opsi.org"}, {"hostId": ["client1.opsi.org", "client2.opsi.org"]}))

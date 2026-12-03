@@ -97,8 +97,17 @@ class RPCConfigMixin(Protocol):
 		lock: bool = True,
 	) -> None:
 		config = to_object_class(config, Config)
-		query, data = self._mysql.insert_query(table="CONFIG", obj=config, ace=ace, create=create, set_null=set_null)
-		modify_values = create or data.get("possibleValues") is not None
+		modify_values = create or config.possibleValues is not None
+		query, data = self._mysql.insert_query(
+			table="CONFIG",
+			obj=config,
+			ace=ace,
+			create=create,
+			set_null=set_null,
+			related_write_attributes=("possibleValues", "defaultValues") if modify_values else (),
+		)
+		if not query:
+			return
 		with self._mysql.session(session) as session:  # noqa
 			with self._mysql.table_lock(session, {"CONFIG": "WRITE", "CONFIG_VALUE": "WRITE"}) if lock else nullcontext():
 				if modify_values:

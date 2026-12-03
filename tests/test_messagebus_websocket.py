@@ -11,7 +11,7 @@ import random
 from random import randbytes
 from time import sleep, time
 from typing import Literal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
@@ -44,12 +44,13 @@ from opsi.opsi.service.client import Messagebus, MessagebusListener, ServiceClie
 from opsi.opsi.service.client._service_client import WebSocket
 from opsi.opsi.service.model.object import OpsiClient, UnicodeConfig
 from starlette.testclient import WebSocketTestSession
+from starlette.websockets import WebSocket as StarletteWebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from opsiconfd.backend.auth import RPCACE
 from opsiconfd.backend.rpc.main import Backend
 from opsiconfd.config import get_configserver_id
-from opsiconfd.messagebus.websocket import _check_message_type_access
+from opsiconfd.messagebus.websocket import MessagebusWebsocket, _check_message_type_access
 from opsiconfd.redis import Redis, async_redis_client, get_redis_connections, redis_client
 from opsiconfd.session import OPSISession, session_manager
 
@@ -496,6 +497,54 @@ def test_messagebus_jsonrpc(test_client: OpsiconfdTestClient) -> None:  # noqa: 
 				"message": "No permission for method 'hostControl_start'",
 				"data": {"class": "OpsiServicePermissionError", "details": None},
 			}
+
+
+@pytest.mark.parametrize(
+	"target, is_admin, allowed",
+	[
+		("depot", False, False),
+		("depot", True, True),
+		("config_alias", False, True),
+		("config_canonical", False, True),
+	],
+)
+async def test_messagebus_jsonrpc_channel_access(target: str, is_admin: bool, allowed: bool) -> None:
+	"""Only administrators can publish JSON-RPC requests directly to a remote depot."""
+	config_channel = f"service:depot:{get_configserver_id()}:jsonrpc"
+	channel = {
+		"depot": "service:depot:remote-depot.opsi.test:jsonrpc",
+		"config_alias": "service:config:jsonrpc",
+		"config_canonical": config_channel,
+	}[target]
+	session = OPSISession(client_addr="127.0.0.1")
+	session.is_admin = is_admin
+	scope = {"type": "websocket", "session": session}
+	receive, send = AsyncMock(), AsyncMock()
+	websocket = StarletteWebSocket(scope, receive, send)
+	with (
+		patch("opsiconfd.messagebus.websocket.Worker.get_instance") as worker,
+		patch("opsiconfd.messagebus.websocket.get_unprotected_backend"),
+		patch("opsiconfd.messagebus.websocket.send_message") as publish,
+		patch.object(MessagebusWebsocket, "_send_message_to_websocket") as send_response,
+	):
+		worker.return_value.id = "test:1"
+		endpoint = MessagebusWebsocket(scope, receive, send)
+		endpoint._messagebus_user_id = "user:admin" if is_admin else "host:msgbus-test-client.opsi.test"
+		endpoint._session_channel = f"session:{uuid4()}"
+		request = JSONRPCRequestMessage(sender=CONNECTION_USER_CHANNEL, channel=channel, method="accessControl_userIsAdmin")
+		await endpoint.on_receive(websocket, request.to_msgpack())
+
+		if allowed:
+			publish.assert_awaited_once()
+			assert publish.call_args.args[0].channel == (config_channel if target == "config_alias" else channel)
+			send_response.assert_not_awaited()
+		else:
+			publish.assert_not_awaited()
+			send_response.assert_awaited_once()
+			response = send_response.call_args.args[1]
+			assert isinstance(response, GeneralErrorMessage)
+			assert response.ref_id == request.id
+			assert f"channel {channel!r} denied" in response.error.message
 
 
 def test_messagebus_message_type_access(

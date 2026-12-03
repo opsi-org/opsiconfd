@@ -17,7 +17,6 @@ import os
 import random
 import re
 import shutil
-import subprocess
 import tempfile
 import uuid
 from collections.abc import Generator
@@ -49,7 +48,7 @@ from opsi.opsi.package import signing as package_signing
 from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
-from opsi.process import run_script_file
+from opsi.process import run_command, run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
 
@@ -70,6 +69,7 @@ SIGNING_TRUST_LOCAL = Path("/etc/opsi/signing-trust/trust.toml")
 # (root+intermediate), encrypted at rest via systemd-creds. Root key is not used here at all -
 # only the intermediate signs incoming CSRs, so the root stays untouched day to day.
 SIGNING_CA_DIR = Path("/etc/opsi/signing")
+SYSTEMD_CREDS_DECRYPT_TIMEOUT = 10  # Seconds
 
 if TYPE_CHECKING:
 	from types import TracebackType
@@ -354,10 +354,10 @@ class RPCDepotserverMixin(Protocol):
 		# opsiconfd drops root privileges early and serves RPCs as its own unprivileged user
 		# (os.getuid() here is that user, e.g. "opsiconfd") - the credential was encrypted
 		# scoped to that same UID (--uid=), not root-only, so it can actually be decrypted here.
-		key_pem = subprocess.run(
+		key_pem = run_command(
 			["systemd-creds", "decrypt", f"--uid={os.getuid()}", "--name=opsi-signing-intermediate-key", str(intermediate_key_cred), "-"],
-			check=True, capture_output=True,
-		).stdout
+			timeout=SYSTEMD_CREDS_DECRYPT_TIMEOUT,
+		).get_stdout_bytes()
 		# systemd-creds already encrypts the key at rest; the decrypted PEM itself has no separate passphrase.
 		intermediate_key = serialization.load_pem_private_key(key_pem, password=None)
 		if not isinstance(intermediate_key, EllipticCurvePrivateKey):

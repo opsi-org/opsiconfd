@@ -88,12 +88,12 @@ def test_request_signing_certificate_issues_cert_from_valid_ec_csr(
 	csr, _ = create_server_cert_signing_request(subject={"CN": "functest-signer"}, key=caller_key, ip_addresses=set(), hostnames=set())
 	csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
-	fake_run = MagicMock(return_value=SimpleNamespace(stdout=intermediate_key.private_bytes(
+	fake_run = MagicMock(return_value=SimpleNamespace(get_stdout_bytes=lambda: intermediate_key.private_bytes(
 		encoding=serialization.Encoding.PEM,
 		format=serialization.PrivateFormat.PKCS8,
 		encryption_algorithm=serialization.NoEncryption(),
 	)))
-	monkeypatch.setattr(depot_module.subprocess, "run", fake_run)
+	monkeypatch.setattr(depot_module, "run_command", fake_run)
 
 	chain_pem = _DummyDepotBackend().depot_requestPackageSigningCertificate(csr_pem)  # ty: ignore[invalid-argument-type]
 

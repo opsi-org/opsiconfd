@@ -1111,7 +1111,7 @@ wheels = [
 
 [[package]]
 name = "opsiconfd"
-version = "4.3.65.2"
+version = "4.3.66.2"
 source = { editable = "." }
 dependencies = [
     { name = "acme" },
@@ -1236,7 +1236,7 @@ requires-dist = [
     { name = "pysaml2", specifier = ">=7.5.5" },
     { name = "python-magic", specifier = ">=0.4" },
     { name = "python-multipart", specifier = ">=0.0" },
-    { name = "python-opsi", specifier = ">=4.3.36.3" },
+    { name = "python-opsi", specifier = ">=4.3.37.0" },
     { name = "qrcode", specifier = ">=8.0" },
     { name = "redis", specifier = ">=8.1" },
     { name = "rich", specifier = ">=13.0" },

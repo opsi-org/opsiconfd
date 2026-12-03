@@ -11,13 +11,15 @@ import os
 import shutil
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from opsi.exception import BackendError
-from opsi.opsi.service.model.object import ProductIcon
+from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
 
 from opsiconfd.backend.rpc.depot import replace_directory
+from opsiconfd.config import get_depotserver_id
 from tests.utils import UnprotectedBackend, backend, clean_mysql, make_png  # noqa: F401
 
 TESTDIR = Path("tests/data/workbench/test_dir")
@@ -319,3 +321,93 @@ def test_depot_installPackage_keeps_product_locked_if_files_are_not_restored(
 
 	product_on_depots = backend.productOnDepot_getObjects(productId="localboot_new")
 	assert [(pod.productVersion, pod.locked) for pod in product_on_depots] == [("43.0", True)]
+
+
+def create_clients_with_cache_requests(backend: UnprotectedBackend, product_id: str) -> dict[str, str]:  # noqa: F811
+	"""Create clients of this depot and of another depot, return their ids by purpose."""
+	other_depot = OpsiDepotserver(id="other-depot.opsi.test")
+	backend.host_createObjects([other_depot])
+	client_ids = {
+		"requested": "cache-requested.opsi.test",
+		"not_requested": "cache-not-requested.opsi.test",
+		"no_cache_attributes": "cache-no-attributes.opsi.test",
+		"other_depot": "cache-other-depot.opsi.test",
+	}
+	backend.host_createObjects([OpsiClient(id=client_id) for client_id in client_ids.values()])
+	for client_id in client_ids.values():
+		depot_id = other_depot.id if client_id == client_ids["other_depot"] else get_depotserver_id()
+		backend.configState_create(configId="clientconfig.depot.id", objectId=client_id, values=[depot_id])
+
+	def product_on_client(client_id: str, **attributes: Any) -> ProductOnClient:
+		return ProductOnClient(productId=product_id, productType="LocalbootProduct", clientId=client_id, **attributes)
+
+	backend.productOnClient_createObjects(
+		[
+			product_on_client(
+				client_ids["requested"], actionProgress="keep", cacheRequest="cache", cacheStatus="cached", cacheVersion="42.0-1337"
+			),
+			product_on_client(client_ids["not_requested"], cacheRequest="none", cacheStatus="cached", cacheVersion="42.0-1337"),
+			product_on_client(client_ids["no_cache_attributes"], actionProgress="keep"),
+			product_on_client(client_ids["other_depot"], cacheRequest="cache", cacheStatus="caching", cacheVersion="42.0-1337"),
+		]
+	)
+	return client_ids
+
+
+def get_cache_state(backend: UnprotectedBackend, client_id: str) -> tuple[str | None, str | None, str | None]:  # noqa: F811
+	poc = backend.productOnClient_getObjects(clientId=client_id)[0]
+	return (poc.cacheRequest, poc.cacheStatus, poc.actionProgress)
+
+
+def test_depot_uninstallPackage_resets_cache_requests(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	write_package_source(package_dir, "42.0", b"data")
+	backend.workbench_installPackage(package_dir.name)
+	client_ids = create_clients_with_cache_requests(backend, "localboot_new")
+	# A pending request does not prevent the removal, also if the package must not be removed while it is in use
+	backend.config_createObjects([BoolConfig(id="allow_to_remove_package_in_use", defaultValues=[False])])
+
+	backend.depot_uninstallPackage("localboot_new")
+
+	assert backend.productOnDepot_getObjects(productId="localboot_new") == []
+	# Only the request is reset, the client resets the status
+	assert get_cache_state(backend, client_ids["requested"]) == ("none", "cached", "keep")
+	assert get_cache_state(backend, client_ids["not_requested"]) == ("none", "cached", None)
+	assert get_cache_state(backend, client_ids["no_cache_attributes"]) == (None, None, "keep")
+	assert get_cache_state(backend, client_ids["other_depot"]) == ("cache", "caching", None)
+
+
+def test_depot_uninstallPackage_keeps_cache_requests_if_removal_fails(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	write_package_source(package_dir, "42.0", b"data")
+	backend.workbench_installPackage(package_dir.name)
+	client_ids = create_clients_with_cache_requests(backend, "localboot_new")
+	product_on_depot = backend.productOnDepot_getObjects(productId="localboot_new")[0]
+	product_on_depot.setLocked(True)
+	backend.productOnDepot_updateObject(product_on_depot)
+
+	with pytest.raises(BackendError, match="locked"):
+		backend.depot_uninstallPackage("localboot_new")
+
+	assert backend.productOnDepot_getObjects(productId="localboot_new")
+	assert get_cache_state(backend, client_ids["requested"]) == ("cache", "cached", "keep")
+
+
+def test_depot_uninstallPackage_ignores_failure_to_reset_cache_requests(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	write_package_source(package_dir, "42.0", b"data")
+	backend.workbench_installPackage(package_dir.name)
+	client_ids = create_clients_with_cache_requests(backend, "localboot_new")
+
+	with patch.object(backend, "productOnClient_updateObjects", side_effect=RuntimeError("update failed")):
+		backend.depot_uninstallPackage("localboot_new")
+
+	# The package has been removed, the requests are left for the administrator
+	assert backend.productOnDepot_getObjects(productId="localboot_new") == []
+	assert get_cache_state(backend, client_ids["requested"]) == ("cache", "cached", "keep")

@@ -7,20 +7,144 @@
 setup tests
 """
 
+from __future__ import annotations
+
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from opsi.opsi.service.model.object import OpsiConfigserver
+from sqlalchemy.exc import OperationalError
 
 from opsiconfd.backend.mysql import MySQLConnection, MySQLSession
-from opsiconfd.setup.backend import file_mysql_migration, setup_mysql_user
+from opsiconfd.setup.backend import file_mysql_migration, setup_mysql, setup_mysql_connection, setup_mysql_user
 from opsiconfd.setup.legacy_file_backend import LegacyFileBackendData
 from opsiconfd.utils import get_primary_ip_interface
 
 from .utils import get_config
+
+
+@pytest.mark.parametrize("stage", ("connection", "connect", "create", "update", "cleanup"))
+def test_setup_mysql_retries_connection_failure_with_fresh_connection(stage: str) -> None:
+	"""Retry interrupted setup, including a TLS failure during a schema commit."""
+	error = OperationalError("COMMIT", None, Exception(2026, "TLS/SSL error: unexpected eof while reading"))
+	first_mysql, second_mysql = MagicMock(), MagicMock()
+	# Isolate every database setup stage so a retry never accesses a real database.
+	with (
+		patch("opsiconfd.setup.backend.setup_mysql_connection") as connection,
+		patch("opsiconfd.setup.backend.MySQLConnection", side_effect=[first_mysql, second_mysql]) as mysql_class,
+		patch("opsiconfd.setup.backend.create_database") as create,
+		patch("opsiconfd.setup.backend.update_database") as update,
+		patch("opsiconfd.setup.backend.cleanup_database") as cleanup,
+		patch("opsiconfd.setup.backend.time.sleep") as sleep,
+	):
+		failing_stage = {
+			"connection": connection,
+			"connect": first_mysql.connect,
+			"create": create,
+			"update": update,
+			"cleanup": cleanup,
+		}[stage]
+		failing_stage.side_effect = [error, None]
+
+		setup_mysql(explicit=True)
+
+		sleep.assert_called_once_with(5)
+		assert connection.call_count == 2
+		assert mysql_class.call_count == (1 if stage == "connection" else 2)
+		last_mysql = first_mysql if stage == "connection" else second_mysql
+		update.assert_called_with(last_mysql, force=True)
+		cleanup.assert_called_with(last_mysql)
+		first_mysql.disconnect.assert_called_once_with()
+		if stage != "connection":
+			second_mysql.disconnect.assert_called_once_with()
+
+
+@pytest.mark.parametrize("error_code", (1053, 2002, 2003, 2006, 2013, 2055, 2026))
+def test_setup_mysql_connection_transient_failure_does_not_reconfigure_user(error_code: int) -> None:
+	"""Let the setup retry handle an unavailable database without changing credentials."""
+	error = OperationalError(None, None, Exception(error_code, "TLS/SSL error: unexpected eof while reading"))
+	with (
+		patch("opsiconfd.setup.backend.MySQLConnection") as mysql_class,
+		patch("opsiconfd.setup.backend.setup_mysql_user") as setup_user,
+	):
+		mysql = mysql_class.return_value
+		mysql.connect.side_effect = error
+
+		with pytest.raises(OperationalError) as raised:
+			setup_mysql_connection()
+
+		assert raised.value is error
+		mysql_class.assert_called_once_with()
+		mysql.disconnect.assert_called_once_with()
+		setup_user.assert_not_called()
+
+
+def test_setup_mysql_stops_retrying_after_thirty_seconds() -> None:
+	"""A persistent outage exhausts the retry window and raises the connection error."""
+	error = OperationalError(None, None, Exception(2003, "Connection refused"))
+	clock = 0.0
+
+	def advance_clock(seconds: float) -> None:
+		"""Advance the simulated clock instead of waiting."""
+		nonlocal clock
+		clock += seconds
+
+	with (
+		patch("opsiconfd.setup.backend.setup_mysql_connection", side_effect=error) as connection,
+		patch("opsiconfd.setup.backend.time.monotonic", side_effect=lambda: clock),
+		patch("opsiconfd.setup.backend.time.sleep", side_effect=advance_clock) as sleep,
+	):
+		with pytest.raises(OperationalError) as raised:
+			setup_mysql()
+
+		assert raised.value is error
+		assert clock == 30
+		assert connection.call_count == 7
+		assert sleep.call_args_list == [call(5)] * 6
+
+
+def test_setup_mysql_caps_retry_delay_at_remaining_time() -> None:
+	"""Time spent in setup reduces the remaining retry delay."""
+	error = OperationalError(None, None, Exception(2003, "Connection refused"))
+	with (
+		patch("opsiconfd.setup.backend.setup_mysql_connection", side_effect=error) as connection,
+		patch("opsiconfd.setup.backend.time.monotonic", side_effect=[0, 28, 30]),
+		patch("opsiconfd.setup.backend.time.sleep") as sleep,
+	):
+		with pytest.raises(OperationalError) as raised:
+			setup_mysql()
+
+		assert raised.value is error
+		assert connection.call_count == 2
+		sleep.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(
+	"error, interactive, force",
+	(
+		(OperationalError(None, None, Exception(1045, "Access denied")), False, False),
+		(OperationalError(None, None, Exception(1064, "SQL syntax error")), False, False),
+		(OperationalError(None, None, Exception(2026, "TLS/SSL error: certificate verify failed")), False, False),
+		(RuntimeError("Invalid database configuration"), False, False),
+		(OperationalError(None, None, Exception(2003, "Connection refused")), True, False),
+		(OperationalError(None, None, Exception(2003, "Connection refused")), False, True),
+	),
+)
+def test_setup_mysql_does_not_retry_permanent_errors_or_manual_configuration(error: Exception, interactive: bool, force: bool) -> None:
+	"""Keep permanent failures and manual configuration outside the retry loop."""
+	with (
+		patch("opsiconfd.setup.backend.setup_mysql_connection", side_effect=error) as connection,
+		patch("opsiconfd.setup.backend.time.sleep") as sleep,
+	):
+		with pytest.raises(type(error)) as raised:
+			setup_mysql(interactive=interactive, force=force)
+
+		assert raised.value is error
+		connection.assert_called_once_with(interactive=interactive, force=force)
+		sleep.assert_not_called()
 
 
 @pytest.mark.parametrize(

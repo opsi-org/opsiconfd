@@ -291,6 +291,51 @@ def setup_configs() -> None:
 			)
 		)
 
+	if "clientconfig.wan_vpn" not in config_ids:
+		logger.info("Creating config 'clientconfig.wan_vpn'")
+		add_configs.append(BoolConfig(id="clientconfig.wan_vpn", description="WAN VPN", defaultValues=[False]))
+
+	# Migrate legacy WAN/VPN configs (timer event active, gui_startup events inactive) to clientconfig.wan_vpn.
+	# Runs on every setup, only clients with an explicit active timer event are candidates.
+	timer_states = backend.configState_getObjects(configId="opsiclientd.event_timer.active")
+	candidates = [cs.objectId for cs in timer_states if cs.values == [True]]
+	if candidates:
+		candidates = backend.host_getIdents(returnType="str", type="OpsiClient", id=candidates)
+	if candidates:
+		# Clients with an existing clientconfig.wan_vpn state are already migrated
+		migrated = {cs.objectId for cs in backend.configState_getObjects(configId="clientconfig.wan_vpn", objectId=candidates)}
+		candidates = [client_id for client_id in candidates if client_id not in migrated]
+	if candidates:
+		legacy_values = backend.configState_getValues(
+			config_ids=["opsiclientd.event_gui_startup.active", "opsiclientd.event_gui_startup{user_logged_in}.active"],
+			object_ids=candidates,
+			with_defaults=True,
+		)
+		for client_id in candidates:
+			values = legacy_values.get(client_id) or {}
+			if values.get("opsiclientd.event_gui_startup.active") == [False] and values.get(
+				"opsiclientd.event_gui_startup{user_logged_in}.active"
+			) == [False]:
+				logger.info("Migrating legacy WAN/VPN config of client %r to clientconfig.wan_vpn", client_id)
+				add_config_states.append(ConfigState(configId="clientconfig.wan_vpn", objectId=client_id, values=[True]))
+
+	if "clientconfig.smart_cache" not in config_ids:
+		logger.info("Creating config 'clientconfig.smart_cache'")
+		add_configs.append(BoolConfig(id="clientconfig.smart_cache", description="Smart Cache", defaultValues=[False]))
+
+	if "clientconfig.smart_cache.sync_completed_action" not in config_ids:
+		logger.info("Creating config 'clientconfig.smart_cache.sync_completed_action'")
+		add_configs.append(
+			UnicodeConfig(
+				id="clientconfig.smart_cache.sync_completed_action",
+				description="Action to perform after the product cache is ready",
+				possibleValues=["none", "reboot", "process"],
+				defaultValues=["none"],
+				editable=True,
+				multiValue=False,
+			)
+		)
+
 	if "opsiclientd.control_server.interface" not in config_ids:
 		logger.info("Creating config 'opsiclientd.control_server.interface'")
 		add_configs.append(

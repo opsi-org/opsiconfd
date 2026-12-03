@@ -10,6 +10,7 @@ setup tests
 from unittest.mock import PropertyMock, patch
 
 from opsi.opsi.service.model.object import (
+	BoolConfig,
 	ConfigState,
 	LocalbootProduct,
 	OpsiClient,
@@ -233,3 +234,37 @@ def test_migrate_bootimage_append(backend: UnprotectedBackend) -> None:  # noqa:
 	assert new_states[8].objectId == client2.id
 	assert new_states[8].configId == "netboot.linux-bootimage.cmdline.vga"
 	assert new_states[8].values == ["normal"]
+
+
+def test_migrate_wan_vpn(backend: UnprotectedBackend) -> None:  # noqa: F811
+	wan_client = OpsiClient(id="test-migrate-wan-1.opsi.test")
+	partial_client = OpsiClient(id="test-migrate-wan-2.opsi.test")
+	plain_client = OpsiClient(id="test-migrate-wan-3.opsi.test")
+	migrated_client = OpsiClient(id="test-migrate-wan-4.opsi.test")
+	backend.host_createObjects([wan_client, partial_client, plain_client, migrated_client])
+	backend.config_createObjects(
+		[
+			BoolConfig(id="opsiclientd.event_gui_startup.active", defaultValues=[True]),
+			BoolConfig(id="opsiclientd.event_gui_startup{user_logged_in}.active", defaultValues=[True]),
+			BoolConfig(id="opsiclientd.event_timer.active", defaultValues=[False]),
+		]
+	)
+	config_states = []
+	for client in (wan_client, partial_client, migrated_client):
+		config_states.append(ConfigState(configId="opsiclientd.event_timer.active", objectId=client.id, values=[True]))
+	for client in (wan_client, migrated_client):
+		config_states.append(ConfigState(configId="opsiclientd.event_gui_startup.active", objectId=client.id, values=[False]))
+		config_states.append(
+			ConfigState(configId="opsiclientd.event_gui_startup{user_logged_in}.active", objectId=client.id, values=[False])
+		)
+	# Only one of the gui_startup events is disabled
+	config_states.append(ConfigState(configId="opsiclientd.event_gui_startup.active", objectId=partial_client.id, values=[False]))
+	backend.configState_createObjects(config_states)
+
+	setup_configs()
+	# An explicit state set later must not be overwritten
+	backend.configState_createObjects([ConfigState(configId="clientconfig.wan_vpn", objectId=migrated_client.id, values=[False])])
+	setup_configs()
+
+	states = {cs.objectId: cs.values for cs in backend.configState_getObjects(configId="clientconfig.wan_vpn")}
+	assert states == {wan_client.id: [True], migrated_client.id: [False]}

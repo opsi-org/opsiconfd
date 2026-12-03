@@ -220,9 +220,14 @@ CREATE TABLE IF NOT EXISTS `PRODUCT_ON_CLIENT` (
 	`productVersion` varchar(32) DEFAULT NULL,
 	`packageVersion` varchar(16) DEFAULT NULL,
 	`modificationTime` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+	`cacheRequest` varchar(16) DEFAULT NULL,
+	`cacheStatus` varchar(16) DEFAULT NULL,
+	`cacheVersion` varchar(64) DEFAULT NULL,
+	`cacheInfo` varchar(255) DEFAULT NULL,
 	PRIMARY KEY (`productId`,`productType`,`clientId`),
 	UNIQUE KEY `index_product_on_client_pcid` (`productId`,`clientId`),
 	KEY `index_product_on_client_actionRequest` (`actionRequest`),
+	KEY `index_product_on_client_cacheRequest` (`cacheRequest`),
 	FOREIGN KEY (`clientId`)
 		REFERENCES `HOST` (`hostId`)
 		ON DELETE CASCADE ON UPDATE CASCADE
@@ -1566,5 +1571,23 @@ def update_database(mysql: MySQLConnection, force: bool = False) -> None:
 
 		# schema_version 28
 		# PRODUCT_ICON added
+
+		# schema_version 29
+		for column, definition in (
+			("cacheRequest", "varchar(16)"),
+			("cacheStatus", "varchar(16)"),
+			("cacheVersion", "varchar(64)"),
+			("cacheInfo", "varchar(255)"),
+		):
+			if column not in mysql.tables["PRODUCT_ON_CLIENT"]:
+				logger.info("Adding column '%s' on table PRODUCT_ON_CLIENT.", column)
+				session.execute(f"ALTER TABLE `PRODUCT_ON_CLIENT` ADD `{column}` {definition} DEFAULT NULL")
+		create_index(
+			session=session,
+			database=mysql.database,
+			table="PRODUCT_ON_CLIENT",
+			index="index_product_on_client_cacheRequest",
+			columns=["cacheRequest"],
+		)
 
 		# Be sure to update MySQLConnection.schema_version as well when changing this function.

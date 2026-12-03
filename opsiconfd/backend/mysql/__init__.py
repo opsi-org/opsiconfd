@@ -1059,6 +1059,13 @@ class MySQLConnection:
 		set_null: bool = True,
 		additional_data: dict[str, Any] | None = None,
 	) -> tuple[str, dict[str, Any]]:
+		"""Build an object write query, limiting self-scoped host writes to updates."""
+		allowed_client_ids = self.get_allowed_client_ids(ace)
+		if table == "HOST" and allowed_client_ids is not None:
+			if not allowed_client_ids:
+				raise OpsiServicePermissionError("No host ID for self-scoped host write")
+			create = False
+
 		if not isinstance(obj, BaseObject):
 			obj = OBJECT_CLASSES[obj["type"]].fromHash(obj)
 		assert isinstance(obj, BaseObject)
@@ -1070,8 +1077,6 @@ class MySQLConnection:
 			ident_attrs = list(obj.getIdent("dict"))
 		columns = self.get_columns([table], ace=ace)
 		conversions = self._get_write_conversions(type(obj))
-
-		allowed_client_ids = self.get_allowed_client_ids(ace)
 
 		cols = []
 		vals = []
@@ -1095,10 +1100,9 @@ class MySQLConnection:
 					"Group",
 					"ProductProperty",
 				):
-					# Abstact class
+					# Abstract class
 					continue
-				if not create and data[attr] in ("OpsiCLient", "OpsiConfigserver", "OpsiDepotserver"):
-					# Do not allow to change type
+				if not create and table == "HOST":
 					continue
 
 			if attr in ("systemUUID", "ipAddress", "hardwareAddress") and data.get(attr) == "":

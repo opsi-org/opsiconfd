@@ -461,6 +461,33 @@ def test_get_columns() -> None:
 				assert info.select is None
 
 
+@pytest.mark.parametrize("self_only", (True, False))
+def test_host_insert_query_respects_self_scope(self_only: bool) -> None:
+	"""Self-scoped host writes only update an existing host and preserve its type."""
+	con = MySQLConnection.__new__(MySQLConnection)
+	con.tables = {"HOST": {"hostId": {}, "type": {}, "description": {}}}
+	host = OpsiClient(id="client1.opsi.org", description="Updated description")
+	ace = [RPCACE(method_re=re.compile(".*"), type="self", id=host.id)] if self_only else []
+	token = contextvar_client_session.set(SimpleNamespace(host_id=host.id))  # ty: ignore[invalid-argument-type]
+	try:
+		query, params = con.insert_query(table="HOST", obj=host, ace=ace, create=True, set_null=False)
+	finally:
+		contextvar_client_session.reset(token)
+
+	assert params["id"] == host.id
+	assert params["description"] == host.description
+	if self_only:
+		assert query.startswith("UPDATE `HOST` SET ")
+		assert "`description` = :description" in query
+		assert query.endswith(" WHERE `hostId` = :id")
+		assert "`type`" not in query
+	else:
+		insert, duplicate_update = query.split(" ON DUPLICATE KEY UPDATE ")
+		assert insert.startswith("INSERT INTO `HOST` ")
+		assert "`type`" in insert
+		assert "`description` = :description" in duplicate_update
+
+
 @pytest.mark.parametrize("filter", ({}, {"hostId": "client1.opsi.org"}, {"hostId": ["client1.opsi.org", "client2.opsi.org"]}))
 def test_audit_hardware_on_host_get_restricted_to_self(filter: dict[str, Any]) -> None:
 	con = MySQLConnection.__new__(MySQLConnection)

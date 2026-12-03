@@ -33,7 +33,14 @@ class RPCLicensePoolMixin(Protocol):
 		session: MySQLSession | None = None,
 		lock: bool = True,
 	) -> None:
-		query, data = self._mysql.insert_query(table="LICENSE_POOL", obj=license_pool, ace=ace, create=create, set_null=set_null)
+		query, data = self._mysql.insert_query(
+			table="LICENSE_POOL",
+			obj=license_pool,
+			ace=ace,
+			create=create,
+			set_null=set_null,
+			related_write_attributes=("productIds",),
+		)
 		with self._mysql.session(session) as session:  # noqa
 			with (
 				self._mysql.table_lock(session, {"LICENSE_POOL": "WRITE", "PRODUCT_ID_TO_LICENSE_POOL": "WRITE"}) if lock else nullcontext()

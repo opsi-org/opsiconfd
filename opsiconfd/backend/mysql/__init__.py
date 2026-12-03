@@ -1080,39 +1080,58 @@ class MySQLConnection:
 		create: bool = True,
 		set_null: bool = True,
 		additional_data: dict[str, Any] | None = None,
+		related_write_attributes: tuple[str, ...] = (),
 	) -> tuple[str, dict[str, Any]]:
-		"""Build an object write query, limiting self-scoped host writes to updates."""
-		allowed_client_ids = self.get_allowed_client_ids(ace)
-		if table == "HOST" and allowed_client_ids is not None:
-			if not allowed_client_ids:
-				raise OpsiServicePermissionError("No host ID for self-scoped host write")
-			create = False
-
+		"""Build an authorized object write and check attributes written by the caller in related tables."""
 		if not isinstance(obj, BaseObject):
 			obj = OBJECT_CLASSES[obj["type"]].fromHash(obj)
 		assert isinstance(obj, BaseObject)
 		if set_null:
 			obj.setDefaults()
 		data = obj.to_hash()
+		columns = self.get_columns([table], ace=[])
+		client_id_attr = next((attr for attr, column in columns.items() if column.client_id_column), None)
+		client_session = contextvar_client_session.get()
+		owns_row = bool(client_id_attr and client_session and client_session.host_id and data.get(client_id_attr) == client_session.host_id)
+		write_ace = [entry for entry in ace if entry.type != "self" or owns_row]
+		if ace and not write_ace:
+			raise OpsiServicePermissionError("No permission to write this object")
+
+		def entry_allows_attribute(entry: RPCACE, attr: str) -> bool:
+			"""Check attribute restrictions on a single applicable ACE."""
+			return (not entry.allowed_attributes or attr in entry.allowed_attributes) and attr not in entry.denied_attributes
+
+		def can_write(attr: str) -> bool:
+			"""Check whether an applicable ACE grants write access to the attribute."""
+			return not ace or any(entry_allows_attribute(entry, attr) for entry in write_ace)
+
+		if table == "HOST" and any(entry.type == "self" for entry in write_ace):
+			# Only a grant independent of self may authorize an upsert that assigns the host type.
+			create = create and any(entry.type != "self" and entry_allows_attribute(entry, "type") for entry in write_ace)
+
+		for attr in related_write_attributes:
+			if not can_write(attr):
+				raise OpsiServicePermissionError(f"No permission for attribute {attr}")
+
 		ident_attrs = []
 		if not create:
 			ident_attrs = list(obj.getIdent("dict"))
-		columns = self.get_columns([table], ace=ace)
+			if client_id_attr and any(entry.type == "self" for entry in write_ace) and client_id_attr not in ident_attrs:
+				ident_attrs.append(client_id_attr)
 		conversions = self._get_write_conversions(type(obj))
 
 		cols = []
 		vals = []
 		where = []
 		updates = []
+		ident_columns = []
 		for attr, column in columns.items():
 			if attr not in data:
 				continue
 
-			if allowed_client_ids and column.client_id_column and data.get(attr) not in allowed_client_ids:
-				raise OpsiServicePermissionError(f"No permission for {column}/{attr}: {data.get(attr)}")
-
 			if attr in ident_attrs:
 				where.append(f"`{column.column}` = :{attr}")
+				ident_columns.append(f"`{column.column}`")
 
 			if attr == "type":
 				if data[attr] in (
@@ -1132,6 +1151,11 @@ class MySQLConnection:
 			elif not set_null and data.get(attr) is None:
 				continue
 
+			if not can_write(attr):
+				if attr in ident_attrs:
+					continue
+				raise OpsiServicePermissionError(f"No permission for attribute {attr}")
+
 			try:
 				data[attr] = conversions[attr](data[attr])
 			except KeyError:
@@ -1143,11 +1167,18 @@ class MySQLConnection:
 
 		if additional_data:
 			for col, val in additional_data.items():
+				attr = self._column_to_attribute.get(table, {}).get(col, col)
+				if col not in self.tables[table] or attr in data or col in data or columns[attr].client_id_column:
+					raise ValueError(f"Invalid additional write column {col!r} for {table}")
 				cols.append(f"`{col}`")
 				vals.append(f":{col}")
 				updates.append(f"`{col}` = :{col}")
 				where.append(f"`{col}` = :{col}")
 				data[col] = val
+
+		if not updates and related_write_attributes and ident_columns:
+			# Let the caller detect an existing parent row without changing its identifier.
+			updates.append(f"{ident_columns[0]} = {ident_columns[0]}")
 
 		if not updates:
 			return "", {}

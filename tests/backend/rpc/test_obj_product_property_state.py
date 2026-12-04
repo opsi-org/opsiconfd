@@ -471,7 +471,7 @@ def test_product_property_state_getValues_clients_same_depot(
 	test_client: OpsiconfdTestClient,  # noqa: F811
 ) -> None:
 	test_client.auth = (ADMIN_USER, ADMIN_PASS)
-	product_property_bool, product_property_unicode = create_test_product_properties(test_client)
+	_product_property_bool, product_property_unicode = create_test_product_properties(test_client)
 	client1, client2 = create_test_clients(test_client)
 	product_id = product_property_unicode["productId"]
 	property_id = product_property_unicode["propertyId"]

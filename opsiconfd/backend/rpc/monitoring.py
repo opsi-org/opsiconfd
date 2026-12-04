@@ -265,16 +265,16 @@ class RPCMonitoringMixin(Protocol):
 			# Downtimes ending before the delay has passed do not need to be replaced
 			downtimes = [downtime for downtime in downtimes if downtime.end > end]
 			# Create the new downtimes before deleting the old ones to avoid a gap
-			comment = downtimes[0].comment
-			service_names = list(dict.fromkeys(downtime.service for downtime in downtimes if downtime.service is not None))
-			groups = []
-			if any(downtime.service is None for downtime in downtimes):
-				groups.append([])
-			if service_names:
-				groups.append(service_names)
-			for names in groups:
-				for downtime in client.set_downtime(host=monitoring_host, services=names, start=start, end=end, comment=comment):
-					new_downtime_ids.append(downtime.id)
+			if downtimes:
+				service_names = list(dict.fromkeys(downtime.service for downtime in downtimes if downtime.service is not None))
+				groups = [[]] if any(downtime.service is None for downtime in downtimes) else []
+				if service_names:
+					groups.append(service_names)
+				for names in groups:
+					for downtime in client.set_downtime(
+						host=monitoring_host, services=names, start=start, end=end, comment=downtimes[0].comment
+					):
+						new_downtime_ids.append(downtime.id)
 		if downtimes:
 			client.delete_downtimes(downtimes)
 		logger.info(

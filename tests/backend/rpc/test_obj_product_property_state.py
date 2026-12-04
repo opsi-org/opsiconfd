@@ -464,3 +464,35 @@ def test_product_property_state_getValues(default_acl: dict[str, list[RPCACE]], 
 					product_property_unicode["productId"]: {product_property_unicode["propertyId"]: ["client2"]},
 				}
 			}
+
+
+def test_product_property_state_getValues_clients_same_depot(
+	default_acl: dict[str, list[RPCACE]],  # noqa: F811
+	test_client: OpsiconfdTestClient,  # noqa: F811
+) -> None:
+	test_client.auth = (ADMIN_USER, ADMIN_PASS)
+	product_property_bool, product_property_unicode = create_test_product_properties(test_client)
+	client1, client2 = create_test_clients(test_client)
+	product_id = product_property_unicode["productId"]
+	property_id = product_property_unicode["propertyId"]
+
+	# Both clients use the configserver as depot
+	res = test_client.jsonrpc20(
+		method="productPropertyState_createObjects",
+		params=[
+			[
+				ProductPropertyState(productId=product_id, propertyId=property_id, objectId=get_configserver_id(), values=["depot"]),
+				ProductPropertyState(productId=product_id, propertyId=property_id, objectId=client1.id, values=["client1"]),
+			]
+		],
+	)
+	assert "error" not in res
+
+	res = test_client.jsonrpc20(
+		method="productPropertyState_getValues", params={"object_ids": [client1.id, client2.id], "with_defaults": True}
+	)
+	assert "error" not in res
+	assert res["result"] == {
+		client1.id: {product_id: {property_id: ["client1"]}},
+		client2.id: {product_id: {property_id: ["depot"]}},
+	}

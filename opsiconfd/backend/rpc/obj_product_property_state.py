@@ -128,7 +128,10 @@ class RPCProductPropertyStateMixin(Protocol):
 				for host_id in self.host_getIdents(returnType="str", type="OpsiClient", id=client_ids):
 					depot_id = client_id_to_depot_id.get(host_id) or configserver_id
 					if depot_id in depot_values:
-						res[host_id] = depot_values[depot_id].copy()
+						# Copy the nested dicts, otherwise client values would overwrite the values of other clients of the same depot
+						for product_id, properties in depot_values[depot_id].items():
+							for property_id, values in properties.items():
+								res[host_id][product_id][property_id] = list(values)
 
 		for pps in self._productPropertyState_getObjects(productId=product_ids, propertyId=property_ids, objectId=object_ids):
 			res[pps.objectId][pps.productId][pps.propertyId] = pps.values or []

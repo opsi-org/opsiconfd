@@ -130,6 +130,23 @@ def test_setup() -> None:
 		mock_setup.assert_called_once_with(explicit=True)
 
 
+@pytest.mark.parametrize("action", ["restart", "status"])
+def test_restart_or_status_uses_subprocess_environment(action: str) -> None:
+	environment = {"PATH": "/usr/bin"}
+	with (
+		patch("opsiconfd.main.opsiconfd.get_subprocess_environment", return_value=environment) as mock_get_environment,
+		patch("opsiconfd.main.opsiconfd.os.execvpe") as mock_execvpe,
+		get_config({"action": action}),
+	):
+		main()
+	mock_get_environment.assert_called_once_with()
+	mock_execvpe.assert_called_once_with(
+		"systemctl",
+		["systemctl", "--no-pager", "--lines", "0", action, "opsiconfd"],
+		environment,
+	)
+
+
 def test_log_viewer() -> None:
 	with get_config({"action": "log-viewer"}):
 		thread = threading.Thread(target=main, daemon=True)

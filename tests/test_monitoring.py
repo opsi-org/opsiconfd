@@ -416,6 +416,43 @@ def test_monitoring_get_and_remove_downtimes(backend: UnprotectedBackend, monito
 	assert sorted(d.id for d in monitoring.downtimes) == sorted([foreign.id, other_host.id])
 
 
+def test_monitoring_remove_downtime_with_delay(backend: UnprotectedBackend, monitoring: FakeMonitoringClient) -> None:  # noqa: F811
+	foreign = monitoring._add(CLIENT_ID, None, datetime.now(UTC), datetime.now(UTC) + timedelta(hours=1), "Manual downtime")
+	backend.monitoring_setDowntime(duration=3000, hostId=CLIENT_ID, comment="Update")
+	backend.monitoring_setDowntime(duration=3000, hostId=CLIENT_ID, services=["svc1"], comment="Update")
+	backend.monitoring_setDowntime(duration=3000, hostId=CLIENT_ID, services=["svc2"], comment="Update")
+	# Ends before the delay has passed, so it is not replaced
+	short_id = backend.monitoring_setDowntime(duration=30, hostId=CLIENT_ID, services=["svc3"])["downtimeIds"][0]
+
+	before = datetime.now(UTC)
+	result = backend.monitoring_removeDowntime(hostId=CLIENT_ID, delay=120)
+	assert result["removed"] == 3
+	assert len(result["downtimeIds"]) == 3
+
+	remaining = {d.id: d for d in monitoring.downtimes}
+	assert set(remaining) == {foreign.id, short_id, *result["downtimeIds"]}
+	assert sorted(remaining[i].service or "" for i in result["downtimeIds"]) == ["", "svc1", "svc2"]
+	for downtime_id in result["downtimeIds"]:
+		downtime = remaining[downtime_id]
+		assert downtime.comment == f"{PREFIX} Update"
+		assert 119 <= (downtime.end - before).total_seconds() <= 125
+
+	# Without matching downtimes nothing is created
+	assert backend.monitoring_removeDowntime(hostId=CLIENT_ID, services=["unknown"], delay=120) == {
+		"hostId": CLIENT_ID,
+		"monitoringHost": CLIENT_ID,
+		"removed": 0,
+		"downtimeIds": [],
+	}
+	assert len(monitoring.downtimes) == 5
+
+
+@pytest.mark.parametrize("delay", [-1, 3601])
+def test_monitoring_remove_downtime_invalid_delay(backend: UnprotectedBackend, monitoring: FakeMonitoringClient, delay: int) -> None:  # noqa: F811
+	with pytest.raises(BackendBadValueError, match="Delay must be between"):
+		backend.monitoring_removeDowntime(hostId=CLIENT_ID, delay=delay)
+
+
 # --- Config file ---
 
 

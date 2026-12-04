@@ -229,6 +229,7 @@ class RPCMonitoringMixin(Protocol):
 		downtimeIds: list[str] | None = None,
 		services: list[str] | None = None,
 		hostId: str | None = None,
+		delay: int | None = None,
 	) -> dict[str, Any]:
 		"""
 		Remove downtimes set by opsi for a host in the monitoring system.
@@ -236,27 +237,56 @@ class RPCMonitoringMixin(Protocol):
 		Downtimes which were not created by opsi are never removed.
 		Without `downtimeIds` and `services` all opsi downtimes of the host are removed.
 
+		If `delay` is given, the downtimes are not ended immediately.
+		They are replaced by downtimes of the same hosts and services which end automatically after `delay` seconds.
+		The call returns immediately. Downtimes ending within `delay` seconds anyway are left untouched.
+
 		:param downtimeIds: Only remove downtimes with these ids.
 		:param services: Only remove downtimes of these services.
 		:param hostId: Opsi host id. Clients can only remove downtimes of themselves, for all other callers the parameter is required.
-		:return: Dictionary with the keys `hostId`, `monitoringHost` and `removed` (number of removed downtimes).
+		:param delay: Keep the host or services in downtime for this number of seconds before the downtime ends.
+		:return: Dictionary with the keys `hostId`, `monitoringHost`, `removed` (number of removed downtimes) and `downtimeIds` (ids of the replacing downtimes).
 		"""
 		client = self._monitoring_get_client()
 		host_id, monitoring_host = self._monitoring_resolve_host(hostId)
 		services_list = self._monitoring_check_services(services)
 		downtime_ids = {str(downtime_id) for downtime_id in to_list(downtimeIds or [])}
 
+		delay = to_int(delay) if delay else 0
+		max_duration = self._monitoring_config.max_downtime_duration
+		if delay < 0 or delay > max_duration:
+			raise BackendBadValueError(f"Delay must be between 0 and {max_duration} seconds")
+
 		downtimes = self._monitoring_select_downtimes(client, monitoring_host, services_list, downtime_ids)
+		new_downtime_ids: list[str] = []
+		if delay and downtimes:
+			start = datetime.now(UTC).replace(microsecond=0)
+			end = start + timedelta(seconds=delay)
+			# Downtimes ending before the delay has passed do not need to be replaced
+			downtimes = [downtime for downtime in downtimes if downtime.end > end]
+			# Create the new downtimes before deleting the old ones to avoid a gap
+			comment = downtimes[0].comment
+			service_names = list(dict.fromkeys(downtime.service for downtime in downtimes if downtime.service is not None))
+			groups = []
+			if any(downtime.service is None for downtime in downtimes):
+				groups.append([])
+			if service_names:
+				groups.append(service_names)
+			for names in groups:
+				for downtime in client.set_downtime(host=monitoring_host, services=names, start=start, end=end, comment=comment):
+					new_downtime_ids.append(downtime.id)
 		if downtimes:
 			client.delete_downtimes(downtimes)
 		logger.info(
-			"Removed downtimes of host %r (monitoring host %r, services %r): %r",
+			"Removed downtimes of host %r (monitoring host %r, services %r, delay %r): %r, replaced by downtimes: %r",
 			host_id,
 			monitoring_host,
 			services_list,
+			delay,
 			[downtime.id for downtime in downtimes],
+			new_downtime_ids,
 		)
-		return {"hostId": host_id, "monitoringHost": monitoring_host, "removed": len(downtimes)}
+		return {"hostId": host_id, "monitoringHost": monitoring_host, "removed": len(downtimes), "downtimeIds": new_downtime_ids}
 
 	@rpc_method
 	def monitoring_getDowntimes(

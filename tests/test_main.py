@@ -135,8 +135,11 @@ def test_restart_or_status_uses_subprocess_environment(action: str) -> None:
 	environment = {"PATH": "/usr/bin"}
 	with (
 		patch("opsiconfd.main.opsiconfd.get_subprocess_environment", return_value=environment) as mock_get_environment,
-		patch("opsiconfd.main.opsiconfd.os.execvpe") as mock_execvpe,
+		# A real execvpe never returns, so the mock must not return either.
+		# Otherwise opsiconfd would be started and switch to the opsiconfd user.
+		patch("opsiconfd.main.opsiconfd.os.execvpe", side_effect=SystemExit) as mock_execvpe,
 		get_config({"action": action}),
+		pytest.raises(SystemExit),
 	):
 		main()
 	mock_get_environment.assert_called_once_with()

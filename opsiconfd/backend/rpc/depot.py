@@ -27,12 +27,7 @@ from pathlib import Path
 from socket import AF_INET, IPPROTO_UDP, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, socket
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
-from cryptography.x509.oid import ExtendedKeyUsageOID
-from opsi.crypt import ssl as crypt_ssl
-from opsi.crypt.ssl import create_server_cert
+from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
 from opsi.exception import (
 	BackendBadValueError,
 	BackendError,
@@ -43,12 +38,17 @@ from opsi.exception import (
 	BackendUnaccomplishableError,
 )
 from opsi.logging import log_context
-from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
-from opsi.opsi.package import signing as package_signing
+from opsi.opsi.package import (
+	OpsiPackage,
+	create_package_content_file,
+	create_package_md5_file,
+	create_package_zsync_file,
+	verify_package_archive,
+)
 from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnClient, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
-from opsi.process import run_command, run_script_file
+from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
 
@@ -60,16 +60,6 @@ from opsiconfd.config import BOOT_DIR, DEPOT_DIR, PACKAGE_SCRIPT_TIMEOUT, PRODUC
 from opsiconfd.logging import logger
 from opsiconfd.redis import decode_redis_result, redis_client, redis_lock
 from opsiconfd.utils import get_disk_usage, get_file_md5sum
-
-# OTW16 package signing trust config: a uib-shipped anchor+revocation list (updated via
-# package updates) merged with an optional admin-managed local override.
-SIGNING_TRUST_SHIPPED = Path("/usr/share/opsiconfd/signing-trust/trust.toml")
-SIGNING_TRUST_LOCAL = Path("/etc/opsi/signing-trust/trust.toml")
-# Phase 1/2 of workflow/pending/opsi-package-signing.md: the server-held Signing CA material
-# (root+intermediate), encrypted at rest via systemd-creds. Root key is not used here at all -
-# only the intermediate signs incoming CSRs, so the root stays untouched day to day.
-SIGNING_CA_DIR = Path("/etc/opsi/signing")
-SYSTEMD_CREDS_DECRYPT_TIMEOUT = 10  # Seconds
 
 if TYPE_CHECKING:
 	from types import TracebackType
@@ -329,59 +319,6 @@ class RPCDepotserverMixin(Protocol):
 	@rpc_method
 	def depot_getHostRSAPublicKey(self: BackendProtocol) -> str:
 		return Path(self.ssh_rsa_public_key_file).read_text(encoding="utf-8")
-
-	@rpc_method
-	def depot_requestPackageSigningCertificate(self: BackendProtocol, csr_pem: str) -> str:
-		"""
-		Self-issuing CSR flow (Phase 2.3): caller submits a PEM-encoded CSR for their own
-		EC P-256 keypair (the private key never leaves the caller). Any authenticated admin
-		may request one - same auth as opsi-cli's existing login, no separate mechanism.
-		Returns a PEM chain: issued signer cert first, then the signing intermediate cert.
-		"""
-		session = contextvar_client_session.get()
-		if not session or not session.is_admin:
-			raise BackendPermissionDeniedError("Only an opsi admin may request a package-signing certificate")
-
-		csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
-		if not csr.is_signature_valid:
-			raise BackendBadValueError("CSR signature is invalid")
-		public_key = csr.public_key()
-		if not isinstance(public_key, EllipticCurvePublicKey) or not isinstance(public_key.curve, crypt_ssl.REQUIRED_CURVE):
-			raise BackendBadValueError(f"CSR public key must be ECDSA with curve P-256, got {type(public_key)}")
-
-		intermediate_cert = x509.load_pem_x509_certificate(SIGNING_CA_DIR.joinpath("intermediate-cert.pem").read_bytes())
-		intermediate_key_cred = SIGNING_CA_DIR.joinpath("intermediate-key.pem.cred")
-		# opsiconfd drops root privileges early and serves RPCs as its own unprivileged user
-		# (os.getuid() here is that user, e.g. "opsiconfd") - the credential was encrypted
-		# scoped to that same UID (--uid=), not root-only, so it can actually be decrypted here.
-		key_pem = run_command(
-			["systemd-creds", "decrypt", f"--uid={os.getuid()}", "--name=opsi-signing-intermediate-key", str(intermediate_key_cred), "-"],
-			timeout=SYSTEMD_CREDS_DECRYPT_TIMEOUT,
-		).get_stdout_bytes()
-		# systemd-creds already encrypts the key at rest; the decrypted PEM itself has no separate passphrase.
-		intermediate_key = serialization.load_pem_private_key(key_pem, password=None)
-		if not isinstance(intermediate_key, EllipticCurvePrivateKey):
-			raise BackendError(f"Signing intermediate key must be ECDSA, got {type(intermediate_key)}")
-		issued_cert, _ = create_server_cert(
-			subject=crypt_ssl.x509_name_to_dict(csr.subject),
-			valid_days=2 * 365,
-			ip_addresses=set(),
-			hostnames=set(),
-			ca_key=intermediate_key,
-			ca_cert=intermediate_cert,
-			public_key=public_key,
-			key_usage=x509.KeyUsage(
-				digital_signature=True, content_commitment=False, key_encipherment=False,
-				data_encipherment=False, key_agreement=False, key_cert_sign=False, crl_sign=False,
-				encipher_only=False, decipher_only=False,
-			),
-			extended_key_usage=[ExtendedKeyUsageOID.CODE_SIGNING, crypt_ssl.EKU_OPSI_PACKAGE],
-		)
-		logger.notice("Issued package-signing certificate for %r, requested by %r", csr.subject, session.username)
-		return (
-			issued_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
-			+ intermediate_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
-		)
 
 	@rpc_method
 	def depot_getMD5Sum(self: BackendProtocol, filename: str, forceCalculation: bool = False) -> str:
@@ -721,8 +658,8 @@ def stage_and_verify_package_signature(filename: str, temp_dir: Path | None) -> 
 	shutil.copy2(filename, staged_path)
 	staged_path.chmod(0o600)
 
-	trust_store = package_signing.load_trust_store(SIGNING_TRUST_SHIPPED, SIGNING_TRUST_LOCAL)
-	verification = package_signing.verify_package_archive(staged_path, trust_store)
+	trust_store = load_trust_store(SIGNING_TRUST_SHIPPED_FILE, SIGNING_TRUST_LOCAL_FILE)
+	verification = verify_package_archive(staged_path, trust_store)
 	if not verification.valid:
 		if trust_store.mode == "enforce":
 			raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")

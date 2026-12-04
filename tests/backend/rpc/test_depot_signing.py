@@ -4,119 +4,30 @@
 # License: AGPL-3.0-only
 
 """
-test opsiconfd.backend.rpc.depot - OTW16 package-signing additions
+test opsiconfd.backend.rpc.depot - package signature verification
 
-These exercise only the two new, DB-free pieces this feature added to depot.py:
-depot_requestPackageSigningCertificate and stage_and_verify_package_signature. Neither
-needs a real backend/MySQL (unlike the rest of this module's tests), by design - the
-method body never touches `self`, and the staging helper is a free function.
+stage_and_verify_package_signature is a free function and needs no backend or database.
 """
 
+import io
 import stat
-from collections.abc import Generator
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
-from cryptography.x509.oid import NameOID
-from opsi.crypt.ssl import EKU_OPSI_PACKAGE, create_ca, create_server_cert_signing_request, generate_ec_keypair
-from opsi.exception import BackendBadValueError, BackendIOError, BackendPermissionDeniedError
+from opsi.exception import BackendIOError
 
-from opsiconfd import contextvar_client_session
 from opsiconfd.backend.rpc import depot as depot_module
-from opsiconfd.backend.rpc.depot import RPCDepotserverMixin, stage_and_verify_package_signature
-
-
-class _DummyDepotBackend(RPCDepotserverMixin):
-	"""Minimal concrete subclass - depot_requestPackageSigningCertificate never touches self
-	beyond the generic @rpc_method ACL check, which this stubs out (same pattern as
-	tests/backend/rpc/test.py's test_rpc_method_decorator). It intentionally doesn't implement
-	the full ~400-method BackendProtocol, which the signing method never needs - every
-	instantiation below is annotated accordingly."""
-
-	def _get_ace(self, method: str) -> list[Any]:
-		return []
-
-
-@pytest.fixture
-def admin_session() -> Generator[SimpleNamespace]:
-	session = SimpleNamespace(is_admin=True, username="tester")
-	token = contextvar_client_session.set(session)  # ty: ignore[invalid-argument-type]
-	yield session
-	contextvar_client_session.reset(token)
-
-
-def test_request_signing_certificate_requires_admin_session() -> None:
-	token = contextvar_client_session.set(SimpleNamespace(is_admin=False, username="tester"))  # ty: ignore[invalid-argument-type]
-	try:
-		with pytest.raises(BackendPermissionDeniedError):
-			_DummyDepotBackend().depot_requestPackageSigningCertificate("irrelevant")  # ty: ignore[invalid-argument-type]
-	finally:
-		contextvar_client_session.reset(token)
-
-
-def test_request_signing_certificate_rejects_non_ec_csr(admin_session: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-	rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-	csr = (
-		x509.CertificateSigningRequestBuilder()
-		.subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "rsa-csr")]))
-		.sign(rsa_key, hashes.SHA256())
-	)
-	csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode("ascii")
-
-	monkeypatch.setattr(depot_module, "SIGNING_CA_DIR", tmp_path)
-
-	with pytest.raises(BackendBadValueError, match="ECDSA with curve P-256"):
-		_DummyDepotBackend().depot_requestPackageSigningCertificate(csr_pem)  # ty: ignore[invalid-argument-type]
-
-
-def test_request_signing_certificate_issues_cert_from_valid_ec_csr(
-	admin_session: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-	intermediate_key = generate_ec_keypair()
-	intermediate_cert, _ = create_ca(subject={"CN": "test Signing Intermediate CA"}, valid_days=10, key=intermediate_key)
-	tmp_path.joinpath("intermediate-cert.pem").write_bytes(intermediate_cert.public_bytes(serialization.Encoding.PEM))
-	monkeypatch.setattr(depot_module, "SIGNING_CA_DIR", tmp_path)
-
-	caller_key = generate_ec_keypair()
-	csr, _ = create_server_cert_signing_request(subject={"CN": "functest-signer"}, key=caller_key, ip_addresses=set(), hostnames=set())
-	csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode("ascii")
-
-	fake_run = MagicMock(return_value=SimpleNamespace(get_stdout_bytes=lambda: intermediate_key.private_bytes(
-		encoding=serialization.Encoding.PEM,
-		format=serialization.PrivateFormat.PKCS8,
-		encryption_algorithm=serialization.NoEncryption(),
-	)))
-	monkeypatch.setattr(depot_module, "run_command", fake_run)
-
-	chain_pem = _DummyDepotBackend().depot_requestPackageSigningCertificate(csr_pem)  # ty: ignore[invalid-argument-type]
-
-	certs = x509.load_pem_x509_certificates(chain_pem.encode("ascii"))
-	assert len(certs) == 2
-	issued_cert, returned_intermediate = certs
-	assert returned_intermediate == intermediate_cert
-	issued_public_key = issued_cert.public_key()
-	assert isinstance(issued_public_key, EllipticCurvePublicKey)
-	assert issued_public_key.public_numbers() == caller_key.public_key().public_numbers()
-	eku = issued_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-	assert EKU_OPSI_PACKAGE in eku
-	fake_run.assert_called_once()
+from opsiconfd.backend.rpc.depot import stage_and_verify_package_signature
 
 
 def test_stage_and_verify_package_signature_copies_with_restricted_perms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 	original = tmp_path / "original.opsi"
 	original.write_bytes(b"not a real package, content does not matter for this test")
 
-	monkeypatch.setattr(depot_module.package_signing, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
-	monkeypatch.setattr(
-		depot_module.package_signing, "verify_package_archive", lambda *a, **k: SimpleNamespace(valid=True, reason="", signed_by=None)
-	)
+	monkeypatch.setattr(depot_module, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
+	monkeypatch.setattr(depot_module, "verify_package_archive", lambda *a, **k: SimpleNamespace(valid=True, reason="", signed_by=None))
 
 	staged = Path(stage_and_verify_package_signature(str(original), tmp_path))
 
@@ -131,10 +42,8 @@ def test_stage_and_verify_package_signature_creates_missing_temp_dir(tmp_path: P
 	original.write_bytes(b"content")
 	missing_dir = tmp_path / "not-created-yet" / "nested"
 
-	monkeypatch.setattr(depot_module.package_signing, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
-	monkeypatch.setattr(
-		depot_module.package_signing, "verify_package_archive", lambda *a, **k: SimpleNamespace(valid=True, reason="", signed_by=None)
-	)
+	monkeypatch.setattr(depot_module, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
+	monkeypatch.setattr(depot_module, "verify_package_archive", lambda *a, **k: SimpleNamespace(valid=True, reason="", signed_by=None))
 
 	staged = stage_and_verify_package_signature(str(original), missing_dir)
 
@@ -145,9 +54,9 @@ def test_stage_and_verify_package_signature_raises_in_enforce_mode_on_invalid(tm
 	original = tmp_path / "original.opsi"
 	original.write_bytes(b"tampered content")
 
-	monkeypatch.setattr(depot_module.package_signing, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="enforce"))
+	monkeypatch.setattr(depot_module, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="enforce"))
 	monkeypatch.setattr(
-		depot_module.package_signing,
+		depot_module,
 		"verify_package_archive",
 		lambda *a, **k: SimpleNamespace(valid=False, reason="Hash mismatch for 'OPSI.tar.zstd'", signed_by=None),
 	)
@@ -160,9 +69,9 @@ def test_stage_and_verify_package_signature_warns_but_does_not_raise_in_warn_mod
 	original = tmp_path / "original.opsi"
 	original.write_bytes(b"tampered content")
 
-	monkeypatch.setattr(depot_module.package_signing, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
+	monkeypatch.setattr(depot_module, "load_trust_store", lambda *a, **k: SimpleNamespace(mode="warn"))
 	monkeypatch.setattr(
-		depot_module.package_signing,
+		depot_module,
 		"verify_package_archive",
 		lambda *a, **k: SimpleNamespace(valid=False, reason="signature invalid", signed_by=None),
 	)
@@ -172,3 +81,40 @@ def test_stage_and_verify_package_signature_warns_but_does_not_raise_in_warn_mod
 	assert Path(staged).exists()
 
 
+def _unsigned_package(path: Path) -> Path:
+	"""An outer tar archive without OPSI_SIGNATURE.json."""
+	with tarfile.open(path, "w") as tar:
+		info = tarfile.TarInfo(name="OPSI.tar.zstd")
+		info.size = 4
+		tar.addfile(info, io.BytesIO(b"data"))
+	return path
+
+
+@pytest.fixture
+def trust_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+	"""The trust.toml of the administrator. The shipped trust.toml does not exist."""
+	local = tmp_path / "local-trust.toml"
+	monkeypatch.setattr(depot_module, "SIGNING_TRUST_SHIPPED_FILE", tmp_path / "missing.toml")
+	monkeypatch.setattr(depot_module, "SIGNING_TRUST_LOCAL_FILE", local)
+	return local
+
+
+def test_stage_and_verify_package_signature_rejects_unsigned_package_in_enforce_mode(tmp_path: Path, trust_files: Path) -> None:
+	trust_files.write_text('mode = "enforce"\n', encoding="utf-8")
+	package = _unsigned_package(tmp_path / "unsigned.opsi")
+
+	with pytest.raises(BackendIOError, match="OPSI_SIGNATURE.json is missing"):
+		stage_and_verify_package_signature(str(package), tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["warn", "off", None])
+def test_stage_and_verify_package_signature_accepts_unsigned_package_if_the_mode_is_not_enforce(
+	tmp_path: Path, trust_files: Path, mode: str | None
+) -> None:
+	if mode:
+		trust_files.write_text(f'mode = "{mode}"\n', encoding="utf-8")
+	package = _unsigned_package(tmp_path / "unsigned.opsi")
+
+	staged = Path(stage_and_verify_package_signature(str(package), tmp_path))
+
+	assert staged.read_bytes() == package.read_bytes()

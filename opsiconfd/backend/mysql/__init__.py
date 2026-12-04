@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 	from ..rpc.protocol import IdentType
 
 MAX_ALLOWED_PACKET = 16_000_000
+# Attributes of ProductOnClient that are reset to NULL by an empty string
+CACHE_ATTRIBUTES = ("cacheRequest", "cacheStatus", "cacheVersion", "cacheInfo")
 OrderBy = dict[str, Literal["asc", "desc"]]
 
 
@@ -1121,7 +1123,7 @@ class MySQLConnection:
 					# Do not allow to change type
 					continue
 
-			if attr in ("systemUUID", "ipAddress", "hardwareAddress") and data.get(attr) == "":
+			if attr in ("systemUUID", "ipAddress", "hardwareAddress", *CACHE_ATTRIBUTES) and data.get(attr) == "":
 				data[attr] = None
 			elif not set_null and data.get(attr) is None:
 				continue
@@ -1208,6 +1210,8 @@ class MySQLConnection:
 			dat = {}
 			for attr in attrs:
 				val = obj.get(attr)
+				if val == "" and attr in CACHE_ATTRIBUTES:
+					val = None
 				if val is not None:
 					conv = conversions.get(attr)
 					if conv:

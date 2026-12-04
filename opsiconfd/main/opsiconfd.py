@@ -18,6 +18,7 @@ import time
 from io import UnsupportedOperation
 
 from opsi.opsi.service.server import PermissionRegistry
+from opsi.process import get_subprocess_environment
 
 from opsiconfd import __version__
 from opsiconfd.config import (
@@ -48,7 +49,11 @@ def opsiconfd_main() -> None:
 		raise RuntimeError(f"Opsiconfd manager process already running (pid: {manager_pid}, cmdline: {manager_cmd})")
 
 	if config.action in ("restart", "status"):
-		os.execvp("systemctl", ["systemctl", "--no-pager", "--lines", "0", config.action, "opsiconfd"])
+		os.execvpe(
+			"systemctl",
+			["systemctl", "--no-pager", "--lines", "0", config.action, "opsiconfd"],
+			get_subprocess_environment(),
+		)
 
 	if config.action in ("reload", "stop", "force-stop"):
 		init_logging(log_mode="local")

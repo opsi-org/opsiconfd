@@ -17,7 +17,6 @@ import os
 import random
 import re
 import shutil
-import tempfile
 import uuid
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -40,10 +39,11 @@ from opsi.exception import (
 from opsi.logging import log_context
 from opsi.opsi.package import (
 	OpsiPackage,
+	PackageVerificationError,
 	create_package_content_file,
 	create_package_md5_file,
 	create_package_zsync_file,
-	verify_package_archive,
+	open_package_archive,
 )
 from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnClient, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
@@ -649,27 +649,6 @@ class RPCDepotserverMixin(Protocol):
 				sock.sendto(payload, (broadcast_address, port))
 
 
-def stage_and_verify_package_signature(filename: str, temp_dir: Path | None) -> str:
-	"""Copies the package to a staged path, verifies its signature, and returns that path."""
-	base_dir = Path(temp_dir) if temp_dir else Path(TMP_DIR)
-	base_dir.mkdir(parents=True, exist_ok=True)
-	staging_dir = Path(tempfile.mkdtemp(dir=str(base_dir)))
-	staged_path = staging_dir / Path(filename).name
-	shutil.copy2(filename, staged_path)
-	staged_path.chmod(0o600)
-
-	trust_store = load_trust_store(SIGNING_TRUST_SHIPPED_FILE, SIGNING_TRUST_LOCAL_FILE)
-	verification = verify_package_archive(staged_path, trust_store)
-	if not verification.valid:
-		if trust_store.mode == "enforce":
-			raise BackendIOError(f"Package signature verification failed for '{filename}': {verification.reason}")
-		if trust_store.mode == "warn":
-			logger.warning("Package signature verification failed for '%s': %s", filename, verification.reason)
-	elif verification.signed_by:
-		logger.notice("Package '%s' has a valid signature from '%s'", filename, verification.signed_by)
-	return str(staged_path)
-
-
 class DepotserverPackageManager:
 	"""
 	PackageManager handling opsi Depotservers
@@ -694,12 +673,19 @@ class DepotserverPackageManager:
 		def get_opsi_package(
 			filename: str, temp_dir: Path | None, new_product_id: str | None = None
 		) -> Generator[tuple[OpsiPackage, Path]]:
-			opsi_package = OpsiPackage(Path(filename), temp_dir=temp_dir)
-			with TempDir(base_dir=temp_dir) as temp_unpack_dir:
-				if new_product_id:
-					logger.info("Forcing product id '%s'", new_product_id)
-				opsi_package.extract_package_archive(Path(filename), temp_unpack_dir, new_product_id=new_product_id)
-				yield opsi_package, temp_unpack_dir
+			trust_store = load_trust_store(SIGNING_TRUST_SHIPPED_FILE, SIGNING_TRUST_LOCAL_FILE)
+			try:
+				# The package is verified and unpacked from the same private copy, see PKG-VER-7
+				with (
+					open_package_archive(Path(filename), trust_store, temp_dir=temp_dir) as package,
+					TempDir(base_dir=temp_dir) as temp_unpack_dir,
+				):
+					if new_product_id:
+						logger.info("Forcing product id '%s'", new_product_id)
+					package.extract(temp_unpack_dir, new_product_id=new_product_id)
+					yield package.opsi_package, temp_unpack_dir
+			except PackageVerificationError as err:
+				raise BackendIOError(f"Package signature verification failed for '{filename}': {err.result.reason}") from err
 
 		@contextmanager
 		def lock_product(
@@ -966,8 +952,6 @@ class DepotserverPackageManager:
 				raise BackendIOError(f"Package file '{filename}' does not exist or can not be accessed.")
 			if not os.access(filename, os.R_OK):
 				raise BackendIOError(f"Read access denied for package file '{filename}'")
-
-			filename = stage_and_verify_package_signature(filename, temp_dir)
 
 			try:
 				with get_opsi_package(filename, temp_dir, force_product_id) as (opsi_package, tmp_unpack_dir):

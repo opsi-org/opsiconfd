@@ -297,6 +297,26 @@ def test_depot_installPackage_removes_product_on_failed_first_install(
 	assert list((tmp_path / "depot").iterdir()) == []
 
 
+def test_depot_installPackage_rejects_unsigned_package_in_enforce_mode(
+	backend: UnprotectedBackend,  # noqa: F811
+	tmp_path: Path,
+	package_dir: Path,
+) -> None:
+	trust_file = tmp_path / "trust.toml"
+	trust_file.write_text('mode = "enforce"\n', encoding="utf-8")
+	write_package_source(package_dir, "42.0", b"new")
+
+	with (
+		patch("opsiconfd.backend.rpc.depot.SIGNING_TRUST_SHIPPED_FILE", tmp_path / "missing.toml"),
+		patch("opsiconfd.backend.rpc.depot.SIGNING_TRUST_LOCAL_FILE", trust_file),
+		pytest.raises(BackendError, match="Package signature verification failed"),
+	):
+		backend.workbench_installPackage(package_dir.name)
+
+	assert backend.productOnDepot_getObjects(productId="localboot_new") == []
+	assert list((tmp_path / "depot").iterdir()) == []
+
+
 def test_depot_installPackage_keeps_product_locked_if_files_are_not_restored(
 	backend: UnprotectedBackend,  # noqa: F811
 	package_dir: Path,

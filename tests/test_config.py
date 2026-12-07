@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from rich.text import Text
 
 from opsiconfd.config import config as opsiconfd_config
 from opsiconfd.config import ip_address, mask_secrets, network_address, str2bool
@@ -290,12 +291,15 @@ def test_config_file_run_as_user_rejected(tmp_path: Path) -> None:
 			pass
 
 
-def test_help() -> None:
+@pytest.mark.parametrize("force_color", ["0", "1"])
+def test_help(monkeypatch: pytest.MonkeyPatch, force_color: str) -> None:
+	monkeypatch.delenv("NO_COLOR", raising=False)
+	monkeypatch.setenv("FORCE_COLOR", force_color)
 	text = ""
 
 	def print_message(self: Any, message: str, file: Any = None) -> None:
 		nonlocal text
-		text = message
+		text = Text.from_ansi(message).plain
 
 	with patch("argparse.ArgumentParser._print_message", print_message), patch("sys.stdout.isatty", lambda: True):
 		with pytest.raises(SystemExit), get_config(["--help"]):

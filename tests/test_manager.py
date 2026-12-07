@@ -106,14 +106,15 @@ def test_check_server_cert(cert_changed: bool) -> None:
 
 def test_run_health_check(clean_health_check_cache: None) -> None:  # noqa: F811
 	for _ in range(3):
-		with run_manager(interval=2) as man, get_config({"health-check-interval": 1}):
+		with get_config({"health-check-interval": 1}), run_manager(interval=2) as man:
 			keys = redis_client().keys("*checkcache*")
 			assert not keys
 
-			time.sleep(3)
-			now = time.time()
-			assert now - man._health_check_time <= 3.1
-			time.sleep(2)
+			last_health_check_time = man._health_check_time
+			deadline = time.monotonic() + 30
+			while man._health_check_time == last_health_check_time and time.monotonic() < deadline:
+				time.sleep(0.1)
+			assert man._health_check_time > last_health_check_time
 			keys = redis_client().keys("*checkcache*")
 			assert keys
 

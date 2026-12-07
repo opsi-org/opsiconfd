@@ -254,9 +254,7 @@ def get_server_cert_info() -> dict[str, Any]:
 	return get_cert_info(load_local_server_cert(), config.ssl_server_cert_renew_days)
 
 
-def _require_rsa_private_key(
-	key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey | None,
-) -> rsa.RSAPrivateKey:
+def _require_rsa_private_key(key: object) -> rsa.RSAPrivateKey:
 	if not isinstance(key, rsa.RSAPrivateKey):
 		raise TypeError(f"Not a RSA private key, but {key.__class__.__name__ if key is not None else 'None'}")
 	return key

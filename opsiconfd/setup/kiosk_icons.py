@@ -66,6 +66,7 @@ def read_icons_list(icons_dir: Path) -> dict[str, Path]:
 	Read the file IconsList.txt of a kiosk icon directory.
 
 	Each line has the form `<product id>=<file name>`. The kiosk compares product ids case insensitively.
+	Lines that do not fit are ignored. A list that cannot be read is ignored as a whole.
 
 	Parameters
 	----------
@@ -76,18 +77,23 @@ def read_icons_list(icons_dir: Path) -> dict[str, Path]:
 	-------
 	dict[str, Path] : Paths of the existing icon files by lower case product id.
 		Entries with a file name outside of the directory or without a file are ignored.
+		Empty if the list does not exist or cannot be read.
 	"""
 	icons_list = icons_dir / ICONS_LIST_FILE_NAME
-	if not icons_list.is_file():
+	try:
+		if not icons_list.is_file():
+			return {}
+		raw = icons_list.read_bytes()
+		icons_dir = icons_dir.resolve()
+	except OSError as err:
+		logger.warning("Cannot read kiosk icon list %s: %s", icons_list, err)
 		return {}
 
-	raw = icons_list.read_bytes()
 	try:
 		text = raw.decode("utf-8-sig")
 	except UnicodeDecodeError:
 		text = raw.decode("latin-1")
 
-	icons_dir = icons_dir.resolve()
 	result: dict[str, Path] = {}
 	for line in text.splitlines():
 		product_id, sep, file_name = line.partition("=")
@@ -98,10 +104,14 @@ def read_icons_list(icons_dir: Path) -> dict[str, Path]:
 		if file_name in (".", "..") or PurePosixPath(file_name).name != file_name:
 			logger.warning("Ignoring kiosk icon %r of product %r in %s: invalid file name", file_name, product_id, icons_list)
 			continue
-		path = (icons_dir / file_name).resolve()
-		# Symlinks must not lead out of the icon directory
-		if path.parent != icons_dir or not path.is_file():
-			logger.debug("Kiosk icon file %r of product %r in %s not found", file_name, product_id, icons_list)
+		try:
+			path = (icons_dir / file_name).resolve()
+			# Symlinks must not lead out of the icon directory
+			if path.parent != icons_dir or not path.is_file():
+				logger.debug("Kiosk icon file %r of product %r in %s not found", file_name, product_id, icons_list)
+				continue
+		except (OSError, ValueError) as err:
+			logger.warning("Ignoring kiosk icon %r of product %r in %s: %s", file_name, product_id, icons_list, err)
 			continue
 		result[product_id] = path
 	return result
@@ -243,7 +253,10 @@ def import_kiosk_icons(backend: Backend, depot_dir: Path | str = DEPOT_DIR) -> K
 		if not png:
 			continue
 		for product_version, package_version in versions:
-			icons.append(create_product_icon(product_id, product_version, package_version, png))
+			try:
+				icons.append(create_product_icon(product_id, product_version, package_version, png))
+			except ValueError as err:
+				logger.warning("Cannot create kiosk icon of product %s %s-%s: %s", product_id, product_version, package_version, err)
 
 	if icons:
 		backend.productIcon_createObjects(icons)

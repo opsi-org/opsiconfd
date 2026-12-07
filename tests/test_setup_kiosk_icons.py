@@ -13,7 +13,7 @@ import os
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from opsi.opsi.package import PRODUCT_ICON_MAX_SIZE, ProductIconError, get_png_info
@@ -86,6 +86,23 @@ def test_read_icons_list_parses_entries_and_ignores_invalid_ones(tmp_path: Path)
 
 def test_read_icons_list_returns_empty_without_list(tmp_path: Path) -> None:
 	assert read_icons_list(tmp_path) == {}
+
+
+def test_read_icons_list_ignores_line_that_raises(tmp_path: Path) -> None:
+	(tmp_path / "ok.png").write_bytes(b"x")
+	(tmp_path / "IconsList.txt").write_text("bad=a\0b.png\nok=ok.png\n", encoding="utf-8")
+
+	assert read_icons_list(tmp_path) == {"ok": (tmp_path / "ok.png").resolve()}
+
+
+def test_read_icons_list_ignores_unreadable_list(tmp_path: Path) -> None:
+	(tmp_path / "IconsList.txt").mkdir()
+	assert read_icons_list(tmp_path) == {}
+
+	(tmp_path / "IconsList.txt").rmdir()
+	(tmp_path / "IconsList.txt").write_text("a=a.png\n", encoding="utf-8")
+	with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+		assert read_icons_list(tmp_path) == {}
 
 
 def test_read_icons_list_decodes_latin1(tmp_path: Path) -> None:
@@ -229,3 +246,15 @@ def test_import_without_kiosk_icons_does_not_access_backend(tmp_path: Path) -> N
 	assert result.imported == 0
 	backend.product_getIdents.assert_not_called()
 	backend.productIcon_createObjects.assert_not_called()
+
+
+def test_import_continues_with_next_list_if_a_list_cannot_be_read(tmp_path: Path) -> None:
+	(tmp_path / WINDOWS_DIR).mkdir(parents=True)
+	(tmp_path / WINDOWS_DIR / "IconsList.txt").mkdir()
+	write_icons(tmp_path, LINUX_DIR, {"prod": "ok.png"}, {"ok.png": make_png(256)})
+	backend = make_backend([("prod", "1", "1")])
+
+	result = import_kiosk_icons(backend, tmp_path)
+
+	assert set(created_icons(backend)) == {("prod", "1", "1")}
+	assert result.imported == 1

@@ -47,6 +47,7 @@ from opsiconfd.redis import decode_redis_result, delete_recursively, redis_clien
 from opsiconfd.setup.backend import setup_backend, setup_mysql
 from opsiconfd.setup.configs import setup_configs
 from opsiconfd.setup.files import cleanup_log_files, setup_file_permissions, setup_files
+from opsiconfd.setup.kiosk_icons import setup_kiosk_icons
 from opsiconfd.setup.samba import setup_samba
 from opsiconfd.setup.sudo import setup_sudoers
 from opsiconfd.setup.system import set_unprivileged_port_start, setup_limits, setup_systemd, setup_users_and_groups
@@ -355,6 +356,10 @@ def setup(explicit: bool = True) -> None:
 			# where backend config files are missing
 			logger.warning("Failed to setup backend: %s", err, exc_info=True)
 			backend_available = False
+
+	run_kiosk_icons = "kiosk_icons" not in config.skip_setup and "backend" not in config.skip_setup
+	if run_kiosk_icons and backend_available and get_server_role() == "configserver":
+		setup_kiosk_icons()
 
 	if "limits" not in config.skip_setup:
 		setup_limits()

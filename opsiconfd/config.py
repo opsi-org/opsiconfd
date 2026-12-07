@@ -111,6 +111,7 @@ SKIP_SETUP_ACTIONS = [
 	"files",
 	"grafana",
 	"groups",
+	"kiosk_icons",
 	"limits",
 	"log_files",
 	"metric_downsampling",

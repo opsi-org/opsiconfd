@@ -89,6 +89,7 @@ def mock_all() -> Generator[dict]:
 	with (
 		patch("opsiconfd.setup.setup_limits") as mock_setup_limits,
 		patch("opsiconfd.setup.setup_backend") as mock_setup_backend,
+		patch("opsiconfd.setup.setup_kiosk_icons") as mock_setup_kiosk_icons,
 		patch("opsiconfd.setup.setup_users_and_groups") as mock_setup_users_and_groups,
 		patch("opsiconfd.setup.setup_files") as mock_setup_files,
 		patch("opsiconfd.setup.setup_systemd") as mock_setup_systemd,
@@ -105,6 +106,7 @@ def mock_all() -> Generator[dict]:
 		yield {
 			"setup_limits": mock_setup_limits,
 			"setup_backend": mock_setup_backend,
+			"setup_kiosk_icons": mock_setup_kiosk_icons,
 			"setup_users_and_groups": mock_setup_users_and_groups,
 			"setup_files": mock_setup_files,
 			"setup_systemd": mock_setup_systemd,

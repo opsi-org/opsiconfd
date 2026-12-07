@@ -26,6 +26,7 @@ from pathlib import Path
 from socket import AF_INET, IPPROTO_UDP, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, socket
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
 from opsi.exception import (
 	BackendBadValueError,
 	BackendError,
@@ -36,7 +37,14 @@ from opsi.exception import (
 	BackendUnaccomplishableError,
 )
 from opsi.logging import log_context
-from opsi.opsi.package import OpsiPackage, create_package_content_file, create_package_md5_file, create_package_zsync_file
+from opsi.opsi.package import (
+	OpsiPackage,
+	PackageVerificationError,
+	create_package_content_file,
+	create_package_md5_file,
+	create_package_zsync_file,
+	open_package_archive,
+)
 from opsi.opsi.service.model.object import Product, ProductIcon, ProductOnClient, ProductOnDepot, ProductProperty, ProductPropertyState
 from opsi.opsi.service.model.type import to_bool, to_dict, to_filename, to_host_id, to_product_id, to_string_lower
 from opsi.opsi.service.server import set_rights
@@ -96,7 +104,7 @@ def exchange_paths(path_a: Path, path_b: Path) -> bool:
 	"""
 	try:
 		renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-	except OSError, AttributeError:
+	except (OSError, AttributeError):
 		return False
 
 	if renameat2(AT_FDCWD, os.fsencode(path_a), AT_FDCWD, os.fsencode(path_b), RENAME_EXCHANGE) == 0:
@@ -665,12 +673,19 @@ class DepotserverPackageManager:
 		def get_opsi_package(
 			filename: str, temp_dir: Path | None, new_product_id: str | None = None
 		) -> Generator[tuple[OpsiPackage, Path]]:
-			opsi_package = OpsiPackage(Path(filename), temp_dir=temp_dir)
-			with TempDir(base_dir=temp_dir) as temp_unpack_dir:
-				if new_product_id:
-					logger.info("Forcing product id '%s'", new_product_id)
-				opsi_package.extract_package_archive(Path(filename), temp_unpack_dir, new_product_id=new_product_id)
-				yield opsi_package, temp_unpack_dir
+			trust_store = load_trust_store(SIGNING_TRUST_SHIPPED_FILE, SIGNING_TRUST_LOCAL_FILE)
+			try:
+				# The package is verified and unpacked from the same private copy, see PKG-VER-7
+				with (
+					open_package_archive(Path(filename), trust_store, temp_dir=temp_dir) as package,
+					TempDir(base_dir=temp_dir) as temp_unpack_dir,
+				):
+					if new_product_id:
+						logger.info("Forcing product id '%s'", new_product_id)
+					package.extract(temp_unpack_dir, new_product_id=new_product_id)
+					yield package.opsi_package, temp_unpack_dir
+			except PackageVerificationError as err:
+				raise BackendIOError(f"Package signature verification failed for '{filename}': {err.result.reason}") from err
 
 		@contextmanager
 		def lock_product(

@@ -29,7 +29,7 @@ from uuid import uuid4
 
 import msgpack
 import pytest
-from anyio import EndOfStream
+from anyio import ClosedResourceError, EndOfStream
 from fastapi.testclient import TestClient
 from httpx._auth import BasicAuth
 from httpx._models import Cookies
@@ -535,7 +535,7 @@ class WebSocketMessageReader(Thread):
 			self.running.set()
 			try:
 				data = self.websocket.receive()
-			except EndOfStream:
+			except ClosedResourceError, EndOfStream:
 				break
 			if self.should_stop:
 				break

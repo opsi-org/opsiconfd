@@ -8,7 +8,10 @@ check tests
 """
 
 from pathlib import Path
+from typing import cast
 from unittest import mock
+
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from opsiconfd.check.common import CheckStatus, check_manager
 from opsiconfd.check.ssl import ssl_check
@@ -59,7 +62,7 @@ def test_check_ssl(tmpdir: Path) -> None:
 		ca_subject = get_opsi_ca_subject()
 
 		(ca_crt, ca_key) = create_ca(subject=ca_subject, valid_days=config.ssl_ca_cert_valid_days + 10)
-		store_opsi_ca_key(ca_key)
+		store_opsi_ca_key(cast(rsa.RSAPrivateKey, ca_key))
 		store_opsi_ca_cert(ca_crt)
 
 		(srv_crt, srv_key) = create_local_server_cert(renew=False)
@@ -94,7 +97,7 @@ def test_check_ssl(tmpdir: Path) -> None:
 			assert result.partial_results[0].message.startswith("The subject of the CA has changed from")
 
 		(ca_crt, ca_key) = create_ca(subject=ca_subject, valid_days=config.ssl_ca_cert_renew_days - 10)
-		store_opsi_ca_key(ca_key)
+		store_opsi_ca_key(cast(rsa.RSAPrivateKey, ca_key))
 		store_opsi_ca_cert(ca_crt)
 
 		result = check_manager.get("ssl").run(clear_cache=True)

@@ -12,7 +12,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import pytest
@@ -316,7 +316,7 @@ def test_ca_key_fallback(tmp_path: Path) -> None:
 		mock.patch("opsiconfd.ssl.setup_ssl_file_permissions", lambda: None),
 	):
 		(ca_crt, ca_key) = create_ca(subject={"CN": "opsi CA", "OU": "opsi@opsi.org", "emailAddress": "opsi@opsi.org"}, valid_days=100)
-		store_opsi_ca_key(ca_key)
+		store_opsi_ca_key(cast(rsa.RSAPrivateKey, ca_key))
 		store_opsi_ca_cert(ca_crt)
 
 		new_passphrase = "new-secret"
@@ -381,7 +381,7 @@ def test_recreate_ca(tmp_path: Path, additional_certs: list[str]) -> None:
 				create_ca(subject=subject, valid_days=valid_days, key=load_opsi_ca_key())
 
 			(ca_crt, ca_key) = create_ca(subject=subject, valid_days=valid_days)
-			store_opsi_ca_key(ca_key)
+			store_opsi_ca_key(cast(rsa.RSAPrivateKey, ca_key))
 			store_opsi_ca_cert(ca_crt)
 			if additional_certs:
 				with ssl_ca_cert.open("a", encoding="utf-8") as file:
@@ -667,7 +667,7 @@ def test_letsencrypt_certificate_chain(tmp_path: Path) -> None:
 				ca_key=letsencrypt_ca_key,
 				ca_cert=letsencrypt_ca_crt,
 			)
-			store_local_server_key(srv_key)
+			store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 			store_local_server_cert(srv_crt)
 
 			ca_certs = get_ca_certs()
@@ -762,7 +762,7 @@ def test_intermediate_ca(tmp_path: Path) -> None:
 			assert is_self_signed(ca_crt)
 			assert not is_self_signed(opsi_ca_crt)
 
-			store_opsi_ca_key(opsi_ca_key)
+			store_opsi_ca_key(cast(rsa.RSAPrivateKey, opsi_ca_key))
 			store_opsi_ca_cert(opsi_ca_crt)
 			ssl_ca_cert.write_text(as_pem(ca_crt) + as_pem(opsi_ca_crt), encoding="utf-8")
 
@@ -794,7 +794,7 @@ def test_intermediate_ca(tmp_path: Path) -> None:
 			(opsi_ca_crt, opsi_ca_key) = create_ca(
 				subject=opsi_ca_subject, valid_days=conf.ssl_ca_cert_renew_days - 10, ca_key=ca_key, ca_cert=ca_crt
 			)
-			store_opsi_ca_key(opsi_ca_key)
+			store_opsi_ca_key(cast(rsa.RSAPrivateKey, opsi_ca_key))
 			store_opsi_ca_cert(opsi_ca_crt)
 			with pytest.raises(
 				RuntimeError,
@@ -1206,7 +1206,7 @@ def test_setup_server_cert_custom_ca_wildcard(tmp_path: Path) -> None:
 			ca_key=ca_key,
 			ca_cert=ca_crt,
 		)
-		store_local_server_key(srv_key)
+		store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 		store_local_server_cert(srv_crt)
 		validate_cert(srv_crt, ca_crt)
 		assert setup_server_cert() is False
@@ -1220,7 +1220,7 @@ def test_setup_server_cert_custom_ca_wildcard(tmp_path: Path) -> None:
 			ca_key=ca_key,
 			ca_cert=ca_crt,
 		)
-		store_local_server_key(srv_key)
+		store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 		store_local_server_cert(srv_crt)
 		with pytest.raises(RuntimeError, match=r"Server CN has changed"):
 			setup_server_cert()
@@ -1257,7 +1257,7 @@ def test_setup_server_cert_custom_ca(tmp_path: Path) -> None:
 		(srv_crt, srv_key) = create_server_cert(
 			subject=server_subject, valid_days=1000, ip_addresses=server_ips, hostnames=server_hostnames, ca_key=ca_key, ca_cert=ca_crt
 		)
-		store_local_server_key(srv_key)
+		store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 		store_local_server_cert(srv_crt)
 		assert setup_server_cert() is False
 
@@ -1265,7 +1265,7 @@ def test_setup_server_cert_custom_ca(tmp_path: Path) -> None:
 		(srv_crt, srv_key) = create_server_cert(
 			subject=server_subject, valid_days=10, ip_addresses=server_ips, hostnames=server_hostnames, ca_key=ca_key, ca_cert=ca_crt
 		)
-		store_local_server_key(srv_key)
+		store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 		store_local_server_cert(srv_crt)
 		with pytest.raises(
 			RuntimeError,
@@ -1277,7 +1277,7 @@ def test_setup_server_cert_custom_ca(tmp_path: Path) -> None:
 		(srv_crt, srv_key) = create_server_cert(
 			subject=server_subject, valid_days=1000, ip_addresses=server_ips, hostnames=server_hostnames, ca_key=ca_key, ca_cert=ca_crt
 		)
-		store_local_server_key(srv_key)
+		store_local_server_key(cast(rsa.RSAPrivateKey, srv_key))
 		store_local_server_cert(srv_crt)
 		ssl_ca_cert.write_bytes(b"")
 		_clear_ca_certs_cache()

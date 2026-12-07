@@ -1,0 +1,9 @@
+# Trust store delivered with opsiconfd. Updates restore this file.
+# The mode and the switch uib_anchor are read only from /etc/opsi/signing-trust/trust.toml.
+
+[[anchor]]
+name = "uib-signing-root"
+file = "uib-signing-root.pem"
+
+[revoked]
+fingerprints = []

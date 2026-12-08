@@ -468,11 +468,54 @@ CREATE TABLE IF NOT EXISTS `AUDIT_SOFTWARE_TO_LICENSE_POOL` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 """
 
+TABLE_OPTIONS_PLACEHOLDER = "DEFAULT CHARSET=utf8;"
+DEFAULT_TABLE_OPTIONS = "DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;"
+
+
+def get_table_options(session: Session) -> str:
+	"""
+	Get the character set and collation options for new tables.
+
+	Columns referenced by foreign keys must have the same character set and collation.
+	The default collation of a character set depends on the database server version
+	(e.g. utf8mb3_general_ci before and utf8mb3_uca1400_ai_ci since MariaDB 11.5).
+	New tables therefore have to use the collation of the existing tables.
+
+	Parameters
+	----------
+	session : Session
+		The database session.
+
+	Returns
+	-------
+	str : Table options to be appended to the engine definition, including the trailing semicolon.
+	"""
+	row = session.execute(
+		"""
+		SELECT `CHARACTER_SET_NAME`, `COLLATION_NAME` FROM `INFORMATION_SCHEMA`.`COLUMNS`
+		WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'HOST' AND `COLUMN_NAME` = 'hostId'
+		"""
+	).fetchone()
+	if not row or not row[0] or not row[1]:
+		return DEFAULT_TABLE_OPTIONS
+	charset, collation = row[0], row[1]
+	if not re.fullmatch(r"\w+", charset) or not re.fullmatch(r"\w+", collation):
+		return DEFAULT_TABLE_OPTIONS
+	return f"DEFAULT CHARSET={charset} COLLATE={collation};"
+
+
+def get_create_tables_sql(session: Session) -> str:
+	"""
+	Get CREATE_TABLES_SQL with the character set and collation of the existing tables.
+	"""
+	return CREATE_TABLES_SQL.replace(TABLE_OPTIONS_PLACEHOLDER, get_table_options(session))
+
 
 def create_audit_hardware_tables(session: Session, tables: dict[str, dict[str, dict[str, str | bool | None]]]) -> None:
 	from opsiconfd.backend.rpc.obj_audit_hardware import get_audit_hardware_database_config
 
 	existing_tables = set(tables.keys())
+	table_options = get_table_options(session)
 
 	for hw_class, values in get_audit_hardware_database_config().items():
 		logger.debug("Processing hardware class '%s'", hw_class)
@@ -548,12 +591,12 @@ def create_audit_hardware_tables(session: Session, tables: dict[str, dict[str, d
 		if hardware_device_table_exists:
 			hardware_device_table += " ;\n"
 		else:
-			hardware_device_table += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8;\n"
+			hardware_device_table += f"\n) ENGINE=InnoDB {table_options}\n"
 
 		if hardware_config_table_exists:
 			hardware_config_table += " ;\n"
 		else:
-			hardware_config_table += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8;\n"
+			hardware_config_table += f"\n) ENGINE=InnoDB {table_options}\n"
 
 		# Execute sql query
 		if hardware_device_values_processed or not hardware_device_table_exists:
@@ -811,7 +854,7 @@ def drop_database(mysql: MySQLConnection) -> None:
 
 def update_database(mysql: MySQLConnection, force: bool = False) -> None:
 	with mysql.session() as session:
-		session.execute(CREATE_TABLES_SQL)
+		session.execute(get_create_tables_sql(session))
 		session.commit()
 
 		mysql.read_tables()

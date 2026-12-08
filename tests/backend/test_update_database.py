@@ -7,8 +7,16 @@
 test update database
 """
 
+from __future__ import annotations
+
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+
 from opsiconfd.backend.mysql import MySQLConnection
-from opsiconfd.backend.mysql.schema import update_database
+from opsiconfd.backend.mysql.schema import CREATE_TABLES_SQL as CURRENT_CREATE_TABLES_SQL
+from opsiconfd.backend.mysql.schema import create_audit_hardware_tables, get_create_tables_sql, update_database
 
 CREATE_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS `CONFIG` (
@@ -575,3 +583,72 @@ def test_update_database_product_on_client_cache_attributes_fresh() -> None:
 		finally:
 			with mysql.session() as session:
 				session.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+@pytest.mark.parametrize(
+	"existing_collation, server_default_collation, expected_collation",
+	[
+		("utf8mb3_general_ci", "utf8mb3_uca1400_ai_ci", "utf8mb3_general_ci"),
+		("utf8mb3_uca1400_ai_ci", "utf8mb3_general_ci", "utf8mb3_uca1400_ai_ci"),
+		(None, "utf8mb3_uca1400_ai_ci", "utf8mb3_general_ci"),
+	],
+	ids=["existing-general-ci", "existing-uca1400", "fresh"],
+)
+def test_create_tables_use_collation_of_existing_tables_when_server_default_differs(
+	existing_collation: str | None, server_default_collation: str, expected_collation: str
+) -> None:
+	# New tables with foreign keys must match the collation of the existing tables, whatever the server default is
+	mysql = MySQLConnection()
+	mysql.database = f"opsicollationtest{uuid4().hex}"
+
+	with mysql.connection():
+		try:
+			with mysql.session() as session:
+				if not session.execute(
+					"SELECT 1 FROM `INFORMATION_SCHEMA`.`COLLATIONS` WHERE `COLLATION_NAME` = 'uca1400_ai_ci'"
+				).fetchone():
+					pytest.skip("Requires MariaDB with UCA 14.0.0 collations")
+
+				try:
+					if existing_collation:
+						# Schema created by an older version, without PRODUCT_ICON
+						session.execute(f"SET SESSION character_set_collations = 'utf8mb3={existing_collation}'")
+						session.execute(CURRENT_CREATE_TABLES_SQL)
+						session.execute("DROP TABLE `PRODUCT_ICON`")
+
+					session.execute(f"SET SESSION character_set_collations = 'utf8mb3={server_default_collation}'")
+					session.execute(get_create_tables_sql(session))
+					with patch(
+						"opsiconfd.backend.rpc.obj_audit_hardware.get_audit_hardware_database_config",
+						return_value={"TEST": {"name": {"Scope": "g", "Type": "varchar(255)"}}},
+					):
+						create_audit_hardware_tables(session, {})
+				finally:
+					session.execute("SET SESSION character_set_collations = ''")
+
+				collations = session.execute(
+					"""
+					SELECT DISTINCT `COLLATION_NAME` FROM `INFORMATION_SCHEMA`.`COLUMNS`
+					WHERE `TABLE_SCHEMA` = :database AND (`TABLE_NAME`, `COLUMN_NAME`) IN (
+						('HOST', 'hostId'), ('PRODUCT', 'productId'), ('PRODUCT_ICON', 'productId'),
+						('HARDWARE_CONFIG_TEST', 'hostId')
+					)
+					""",
+					params={"database": mysql.database},
+				).fetchall()
+				assert {row[0] for row in collations} == {expected_collation}
+
+				session.execute(
+					"INSERT INTO `PRODUCT` (`productId`, `productVersion`, `packageVersion`, `type`) "
+					"VALUES ('test-product', '1.0', '1', 'LocalbootProduct')"
+				)
+				session.execute(
+					"INSERT INTO `PRODUCT_ICON` "
+					"(`productId`, `productVersion`, `packageVersion`, `variant`, `mediaType`, `size`, `hash`, `data`) "
+					"VALUES ('test-product', '1.0', '1', 'default', 'image/png', 1, 'test-hash', X'00')"
+				)
+				session.execute("DELETE FROM `PRODUCT` WHERE `productId` = 'test-product'")
+				assert session.execute("SELECT COUNT(*) FROM `PRODUCT_ICON`").scalar() == 0
+		finally:
+			with mysql.session() as session:
+				session.execute(f"DROP DATABASE IF EXISTS `{mysql.database}`")

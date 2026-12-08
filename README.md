@@ -30,6 +30,10 @@ Thus, long runinng JSON-RPC requests could block other requests.
 ## Run Tests
 * Select "Run Tests" on the Status Bar, use the Test Explorer or run `uv run pytest --cov-append --cov opsiconfd --cov-report term --cov-report xml -vv tests` in a terminal
 
+## Database collation
+The default collation of `utf8` differs between MariaDB versions (`utf8mb3_general_ci` before 11.5, `utf8mb3_uca1400_ai_ci` since).
+Columns referenced by foreign keys must use the same collation, so tables created by the schema update use the collation of the existing `HOST.hostId` column.
+Fresh databases use `utf8_general_ci`. The collation of existing tables is not converted.
 
 # Performance
 ## Redis

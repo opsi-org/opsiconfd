@@ -1,0 +1,38 @@
+# Local trust store for the signatures of opsi packages.
+# Managed by the administrator. Updates do not overwrite changes.
+#
+# All settings are optional and commented out. Without a setting the default
+# applies. The default of "mode" can change with a major version of opsiconfd.
+# The trust store delivered with opsiconfd (/usr/share/opsiconfd/signing-trust/)
+# contains the uib anchor and the revocation list of uib. Its anchors and
+# blocked fingerprints are merged with the ones in this file.
+
+# Behavior for a package without signature or with an untrusted signature.
+#   off      Signatures are not checked.
+#   warn     The installation continues, the problem is logged (default).
+#   enforce  The installation is rejected.
+#mode = "warn"
+
+# Trust the signing root CA of uib delivered with opsiconfd (default: true).
+# Set to false to trust only the anchors below.
+#uib_anchor = true
+
+# Signature methods that a package must contain, each fully verified.
+# Allowed values: "ML-DSA-87", "ECDSA-SHA384". Default: empty, one valid
+# signature of any method is sufficient.
+#required_methods = ["ML-DSA-87"]
+
+# Own trust anchors: self-signed root CA certificates in PEM format.
+# "file" is relative to the directory of this file.
+# Add one [[anchor]] section per root certificate.
+#[[anchor]]
+#name = "my-vendor"
+#file = "my-vendor-root.pem"
+
+# Block certificates immediately by their SHA-256 fingerprint (hex).
+# Applies to every certificate of a chain, including intermediate CAs.
+# Remove the comment signs of the section and add one entry per certificate.
+#[revoked]
+#fingerprints = [
+#	"3f8a...c1d2",  # 2026-11-13 key lost
+#]

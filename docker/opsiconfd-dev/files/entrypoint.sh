@@ -40,8 +40,6 @@ if [ -d $OPSICONFD_BASE_DIR ]; then
 	state_file="$OPSICONFD_BASE_DIR/.venv_state"
 	state_lock="$OPSICONFD_BASE_DIR/.venv_state_lock"
 
-	touch "$OPSICONFD_BASE_DIR/docker.$(hostname)"
-
 	while true; do
 		if mkdir "$state_lock" 2>/dev/null; then
 			echo "state lock acquired: $state_lock ($(date +"%Y-%m-%d %H:%M:%S.%N"))"

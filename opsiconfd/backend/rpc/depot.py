@@ -26,6 +26,7 @@ from pathlib import Path
 from socket import AF_INET, IPPROTO_UDP, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, socket
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from opsi.crypt.hash import FileHashAlgorithm
 from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
 from opsi.exception import (
 	BackendBadValueError,
@@ -997,8 +998,12 @@ class DepotserverPackageManager:
 
 							if (tmp_unpack_dir / "BOOT").is_dir():
 								logger.info("Replacing boot dir '%s'", product_boot_path)
-								product_boot_path.parent.mkdir(parents=True, exist_ok=True)
-								boot_data.replace(tmp_unpack_dir / "BOOT")
+								with TempDir(base_dir=tmp_unpack_dir) as boot_staging:
+									# The shared writer derives the manifest name from the directory name.
+									boot_source = (tmp_unpack_dir / "BOOT").rename(boot_staging / product_id)
+									create_package_content_file(boot_source, hash_algorithm=FileHashAlgorithm.BLAKE3)
+									product_boot_path.parent.mkdir(parents=True, exist_ok=True)
+									boot_data.replace(boot_source)
 							else:
 								# Boot files are bound to the package version. SERVER_DATA is copied afterwards.
 								logger.info("Package has no BOOT dir, removing boot dir '%s'", product_boot_path)

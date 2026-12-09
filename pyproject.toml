@@ -114,6 +114,10 @@ package = true
 # pysaml2 pins xmlschema<3 (-> elementpath<5), but only elementpath>=5.1 supports Unicode 17 (Python 3.15)
 override-dependencies = ["xmlschema>=4.3.2", "elementpath>=5.1.4"]
 
+[tool.uv.sources]
+# Remove this pin once python-opsi releases the Boot manifest and lifecycle events.
+python-opsi = { git = "https://gitlab.uib.gmbh/uib/python-opsi.git", rev = "7adab13d8dc1f18a10f827d18301063a0c642eab" }
+
 [tool.ruff]
 line-length = 140
 target-version = "py314"

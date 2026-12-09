@@ -7,6 +7,8 @@
 test opsiconfd.backend.rpc.depot
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 from collections.abc import Generator
@@ -15,7 +17,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from opsi.crypt.hash import FileHashAlgorithm
 from opsi.exception import BackendError
+from opsi.opsi.package import parse_package_content_file
 from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
 
 from opsiconfd.backend.rpc.depot import replace_directory
@@ -54,6 +58,41 @@ def write_package_source(
 	(package_dir / "OPSI" / "control").write_text(control, encoding="utf-8")
 	if failing_script:
 		(package_dir / "OPSI" / failing_script).write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+
+
+def write_netboot_source(package_dir: Path, boot_content: bytes = b"abc") -> Path:
+	"""Write a Netboot package source with BOOT and CLIENT_DATA."""
+	write_package_source(package_dir, "42.0", b"opsi")
+	control_file = package_dir / "OPSI" / "control"
+	control_file.write_text(
+		control_file.read_text(encoding="utf-8").replace("type: localboot", "type: netboot").replace("localboot_new", "netboot_boot"),
+		encoding="utf-8",
+	)
+	boot_dir = package_dir / "BOOT"
+	boot_dir.mkdir()
+	(boot_dir / "kernel.x64").write_bytes(boot_content)
+	return boot_dir
+
+
+def test_depot_installPackage_boot_manifest_uses_effective_product_id(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""Use the forced product ID and a headerless BLAKE3-256 manifest."""
+	write_netboot_source(package_dir)
+	backend.workbench_buildPackage(package_dir.name)
+	package = package_dir / "netboot_boot_42.0-1337.opsi"
+	backend.depot_installPackage(str(package), forceProductId="netboot-renamed", suppressPackageContentFileGeneration=True)
+
+	boot_root = tmp_path / "boot"
+	manifest = boot_root / "netboot-renamed" / "netboot-renamed.files"
+	(entry,) = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	assert entry.filename == "kernel.x64"
+	assert entry.size == 3
+	assert entry.blake3sum == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+	assert manifest.read_text(encoding="utf-8").splitlines() == [f"f 'kernel.x64' 3 {entry.blake3sum}"]
+	assert sorted(path.name for path in boot_root.iterdir()) == ["netboot-renamed"]
 
 
 def test_workbench_buildPackage(

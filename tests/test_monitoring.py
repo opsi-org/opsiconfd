@@ -326,7 +326,9 @@ def test_monitoring_set_host_downtime_as_client(backend: UnprotectedBackend, mon
 	assert result["hostId"] == CLIENT_ID
 	assert result["monitoringHost"] == CLIENT_ID
 	assert result["services"] == []
-	assert (datetime.fromisoformat(result["end"]) - datetime.fromisoformat(result["start"])).total_seconds() == 600
+	end: datetime = datetime.fromisoformat(result["end"])
+	start: datetime = datetime.fromisoformat(result["start"])
+	assert (end - start).total_seconds() == 600
 	assert len(result["downtimeIds"]) == 1
 	assert len(monitoring.downtimes) == 1
 	assert monitoring.downtimes[0].host == CLIENT_ID

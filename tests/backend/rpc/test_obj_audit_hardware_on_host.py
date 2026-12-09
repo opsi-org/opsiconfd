@@ -65,8 +65,8 @@ def test_hwaudit(
 		assert "error" not in res
 
 		for x in res["result"]:
-			first_seen = datetime.fromisoformat(x["firstseen"].replace(" ", "T") + "+00:00")
-			last_seen = datetime.fromisoformat(x["lastseen"].replace(" ", "T") + "+00:00")
+			first_seen: datetime = datetime.fromisoformat(x["firstseen"].replace(" ", "T") + "+00:00")
+			last_seen: datetime = datetime.fromisoformat(x["lastseen"].replace(" ", "T") + "+00:00")
 			assert first_seen.tzname() == "UTC"
 			assert last_seen.tzname() == "UTC"
 			assert abs((now - last_seen).total_seconds()) < 10

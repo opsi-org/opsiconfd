@@ -30,8 +30,8 @@ def get_enabled_hosts(host_ids: Iterable[str] | None = None) -> set[str]:
 	)
 	all_hosts = set(config_states)
 	downtime_hosts = set()
-	now = datetime.now().astimezone()
-	server_timezone = now.tzinfo
+	now: datetime = datetime.now().astimezone()
+	server_timezone = now.tzinfo or UTC
 	for host in all_hosts:
 		downtime_end_str = (config_states[host].get("opsi.check.downtime.end") or [""])[0]
 		if downtime_end_str in (None, "", "None"):

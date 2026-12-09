@@ -489,7 +489,7 @@ class MySQLConnection:
 					raise RuntimeError(error)
 
 			db_time = session.execute("SELECT CURRENT_TIMESTAMP()").fetchone()[0]
-			db_time_utc = datetime.fromisoformat(str(db_time).replace(" ", "T") + "+00:00")
+			db_time_utc: datetime = datetime.fromisoformat(str(db_time).replace(" ", "T") + "+00:00")
 			now = datetime.now(tz=UTC)
 			time_diff = abs((db_time_utc - now).total_seconds())
 			log = logger.info if time_diff < 30 else logger.warning

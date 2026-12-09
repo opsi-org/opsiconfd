@@ -95,6 +95,36 @@ def test_depot_installPackage_boot_manifest_uses_effective_product_id(
 	assert sorted(path.name for path in boot_root.iterdir()) == ["netboot-renamed"]
 
 
+def test_depot_installPackage_publishes_manifest_with_boot_files(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""The existing directory replacement receives the entire new Boot version."""
+	boot_dir = tmp_path / "boot" / "netboot_boot"
+	manifest_name = "netboot_boot.files"
+	write_netboot_source(package_dir, b"old")
+	backend.workbench_installPackage(package_dir.name)
+	previous_manifest = (boot_dir / manifest_name).read_bytes()
+
+	def check_boot_replacement(new_dir: Path, target: Path, old_dir: Path) -> None:
+		"""Check both versions at the point where the replacement is published."""
+		if target == boot_dir:
+			assert (target / "kernel.x64").read_bytes() == b"old"
+			assert (target / manifest_name).read_bytes() == previous_manifest
+			assert (new_dir / "kernel.x64").read_bytes() == b"abc"
+			assert (new_dir / manifest_name).read_bytes() != previous_manifest
+		replace_directory(new_dir, target, old_dir)
+
+	write_netboot_source(package_dir)
+	with patch("opsiconfd.backend.rpc.depot.replace_directory", side_effect=check_boot_replacement) as replace:
+		backend.workbench_installPackage(package_dir.name)
+
+	assert sum(call.args[1] == boot_dir for call in replace.call_args_list) == 1
+	assert (boot_dir / "kernel.x64").read_bytes() == b"abc"
+	assert (boot_dir / manifest_name).read_bytes() != previous_manifest
+
+
 def test_workbench_buildPackage(
 	backend: UnprotectedBackend,  # noqa: F811
 	tmp_path: Path,

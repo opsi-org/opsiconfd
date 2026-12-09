@@ -196,6 +196,13 @@ def test_workbench_installPackage(
 
 		backend.workbench_installPackage("testpackage")
 		assert (depot_path / "localboot_new").exists()
+		manifest = depot_path / "localboot_new" / "localboot_new.files"
+		expected = "f 'test.file' 4 e106e9f86412d7e32841e5ac307df443"
+		assert manifest.read_text(encoding="utf-8").splitlines() == [expected]
+
+		manifest.unlink()
+		backend.depot_createPackageContentFile("localboot_new")
+		assert manifest.read_text(encoding="utf-8").splitlines() == [expected]
 
 
 def test_depot_installPackage_boot_dir(

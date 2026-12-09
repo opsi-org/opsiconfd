@@ -7,6 +7,8 @@
 opsiconfd.messagebus tests
 """
 
+from __future__ import annotations
+
 import random
 from random import randbytes
 from time import sleep, time
@@ -22,6 +24,7 @@ from opsi.opsi.messagebus import (
 	CONNECTION_USER_CHANNEL,
 	ChannelSubscriptionEventMessage,
 	ChannelSubscriptionRequestMessage,
+	EventMessage,
 	FileDownloadRequestMessage,
 	FileTransferErrorMessage,
 	GeneralErrorMessage,
@@ -51,7 +54,7 @@ from opsiconfd.backend.rpc.main import Backend
 from opsiconfd.config import get_configserver_id
 from opsiconfd.messagebus.websocket import _check_message_type_access
 from opsiconfd.redis import Redis, async_redis_client, get_redis_connections, redis_client
-from opsiconfd.session import OPSISession, session_manager
+from opsiconfd.session import OPSISession, module_available, session_manager
 
 from .utils import (  # noqa: F401
 	ADMIN_PASS,
@@ -1005,20 +1008,36 @@ def test_messagebus_agent_no_connection_events(test_client: OpsiconfdTestClient)
 def test_messagebus_agent_access(
 	test_client: OpsiconfdTestClient,  # noqa: F811
 	backend: UnprotectedBackend,  # noqa: F811
+	monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+	"""Verify the channel permissions of a registered, non-admin agent."""
+
+	def test_module_available(module: str) -> bool:
+		"""Enable database authentication without requiring a test license."""
+		return module == "opsi_auth" or module_available(module)
+
+	monkeypatch.setattr("opsiconfd.session.module_available", test_module_available)
 	configserver_id = get_configserver_id()
-	opsi_client = OpsiClient(id="msgbus-agent-test-client.opsi.test", opsiHostKey="f0240d7c5e229cde51085d9e08cd9c04")
+	client_host_key = "f0240d7c5e229cde51085d9e08cd9c04"
+	opsi_client = OpsiClient(id="msgbus-agent-test-client.opsi.test", opsiHostKey=client_host_key)
 	backend.host_createObjects([opsi_client])
 	password = _create_user(test_client, "msgbus-agent3", agent=True)
 	_create_user(test_client, "msgbus-agent4", agent=True)
+	lifecycle_events = ("productOnDepot_created", "productOnDepot_updated", "productOnDepot_deleted")
+	lifecycle_channels = [f"event:{event}" for event in lifecycle_events]
+	subscribe_lifecycle = ChannelSubscriptionRequestMessage(
+		sender=CONNECTION_USER_CHANNEL, channel="service:messagebus", channels=lifecycle_channels, operation="add"
+	)
 
 	def send_and_receive(websocket: WebSocketTestSession, reader: WebSocketMessageReader, message: Message) -> Message:
+		"""Send a message and decode the next response."""
 		reader.purge_messages()
 		websocket.send_bytes(message.to_msgpack())
 		reader.wait_for_message(count=1, timeout=10.0)
 		return Message.from_dict(next(reader.get_messages()))
 
 	def jsonrpc_request(channel: str) -> JSONRPCRequestMessage:
+		"""Build a request that reports whether the caller is an administrator."""
 		return JSONRPCRequestMessage(sender=CONNECTION_USER_CHANNEL, channel=channel, rpc_id="1", method="accessControl_userIsAdmin")
 
 	test_client.auth = ("msgbus-agent3", password)
@@ -1029,8 +1048,22 @@ def test_messagebus_agent_access(
 			# Writing to the config service is allowed
 			response = send_and_receive(websocket, reader, jsonrpc_request("service:config:jsonrpc"))
 			assert isinstance(response, JSONRPCResponseMessage)
+			assert response.error is None
+			assert response.result is False
 
-			# Subscription of event channels is denied
+			response = send_and_receive(websocket, reader, subscribe_lifecycle)
+			assert isinstance(response, ChannelSubscriptionEventMessage)
+			assert response.error is None
+			assert set(lifecycle_channels) <= set(response.subscribed_channels)
+
+			for event, channel in zip(lifecycle_events, lifecycle_channels, strict=True):
+				message = EventMessage(sender=CONNECTION_USER_CHANNEL, channel=channel, event=event)
+				response = send_and_receive(websocket, reader, message)
+				assert isinstance(response, GeneralErrorMessage)
+				assert response.ref_id == message.id
+				assert response.error.message == f"Read access to channel {channel!r} denied"
+
+			# Subscription to unrelated event channels is still denied.
 			response = send_and_receive(
 				websocket,
 				reader,
@@ -1077,6 +1110,15 @@ def test_messagebus_agent_access(
 				)
 				assert isinstance(response, GeneralErrorMessage)
 				assert response.error.message == f"Read access to channel {channel!r} denied"
+
+	test_client.reset_cookies()
+	test_client.auth = (opsi_client.id, client_host_key)
+	with test_client, test_client.websocket_connect("/messagebus/v1") as websocket, WebSocketMessageReader(websocket) as reader:
+		reader.wait_for_message(count=1)
+		response = send_and_receive(websocket, reader, subscribe_lifecycle)
+		assert isinstance(response, ChannelSubscriptionEventMessage)
+		assert response.error
+		assert response.error.message == f"Write access to channel {lifecycle_channels[0]!r} denied"
 
 
 def test_messagebus_agent_boot_get_config(

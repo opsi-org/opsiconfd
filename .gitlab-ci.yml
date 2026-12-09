@@ -1,4 +1,4 @@
-image: docker.uib.gmbh/opsi/dev/pybuilder:deb9
+image: docker.uib.gmbh/opsi/dev/opsi-builder:deb9
 
 variables:
   CI_DEBUG_SERVICES: "false"
@@ -11,7 +11,8 @@ stages:
 test:lint-and-test:
   stage: test
   tags:
-    - docker-x64
+    - docker
+    - x64
   except:
     variables:
       - $SKIP_TESTS
@@ -155,7 +156,8 @@ build:linux-x64:
   stage: build
   image: docker.uib.gmbh/opsi/dev/pybuilder:deb9
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     - export UV_PYTHON_PREFERENCE="only-managed"
     - export UV_PYTHON="3.15"
@@ -187,7 +189,8 @@ build:linux-x64-debug:
   stage: build
   when: manual
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     - export UV_PYTHON_PREFERENCE="only-managed"
     - export UV_PYTHON="3.15"
@@ -226,7 +229,8 @@ build:linux-x64-debug:
 build:linux-arm64:
   stage: build
   tags:
-    - docker-arm64
+    - docker
+    - arm64
   script:
     - export UV_PYTHON_PREFERENCE="only-managed"
     - export UV_PYTHON="3.15"
@@ -255,7 +259,8 @@ build:linux-arm64:
 publish:obs_ext:
   stage: publish
   tags:
-    - docker-x64
+    - docker
+    - x64
   dependencies:
     - build:linux-x64
     - build:linux-arm64

@@ -14,12 +14,12 @@ import shutil
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.exception import BackendError
-from opsi.opsi.package import parse_package_content_file
+from opsi.opsi.package import OpsiPackage, parse_package_content_file
 from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
 
 from opsiconfd.backend.rpc.depot import replace_directory
@@ -276,6 +276,62 @@ def test_depot_installPackage_boot_dir(
 		backend.depot_uninstallPackage("netboot_boot")
 		assert not (depot_path / "netboot_boot").exists()
 		assert not (boot_path / "netboot_boot").exists()
+
+
+@pytest.mark.parametrize("has_previous", [False, True], ids=["first-install", "update"])
+@pytest.mark.parametrize(
+	("link_target", "reason"),
+	[
+		(None, "Boot hash failed"),
+		("/kernel.x64", "absolute"),
+		("../kernel.x64", "leaves"),
+		("missing", "Broken"),
+		("bad-link", "Cyclic"),
+		("dir", "directory"),
+	],
+)
+def test_depot_installPackage_rejects_incomplete_boot_manifest(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+	monkeypatch: pytest.MonkeyPatch,
+	has_previous: bool,
+	link_target: str | None,
+	reason: str,
+) -> None:
+	"""Do not publish a Boot version when hashing or symlink validation fails."""
+	product_boot_dir = tmp_path / "boot" / "netboot_boot"
+	previous_manifest = None
+	if has_previous:
+		write_netboot_source(package_dir, b"old")
+		backend.workbench_installPackage(package_dir.name)
+		previous_manifest = (product_boot_dir / "netboot_boot.files").read_bytes()
+
+	write_netboot_source(package_dir, b"new")
+	package_file = backend.workbench_buildPackage(package_dir.name)
+	if link_target is None:
+		monkeypatch.setattr("opsi.opsi.package._associated_files.hash_file", Mock(side_effect=OSError(reason)))
+	else:
+		extract = OpsiPackage.extract_package_archives
+
+		def extract_with_link(package: OpsiPackage, source: Path, destination: Path, **kwargs: Any) -> None:
+			"""Inject a link at the extraction boundary; the builder cannot package every invalid target."""
+			extract(package, source, destination, **kwargs)
+			(destination / "BOOT" / "dir").mkdir()
+			assert link_target is not None
+			(destination / "BOOT" / "bad-link").symlink_to(link_target)
+
+		monkeypatch.setattr(OpsiPackage, "extract_package_archives", extract_with_link)
+
+	with pytest.raises(BackendError, match=rf"{'kernel.x64' if link_target is None else 'bad-link'}.*{reason}"):
+		backend.depot_installPackage(package_file)
+
+	if has_previous:
+		assert sorted(path.name for path in product_boot_dir.iterdir()) == ["kernel.x64", "netboot_boot.files"]
+		assert (product_boot_dir / "kernel.x64").read_bytes() == b"old"
+		assert (product_boot_dir / "netboot_boot.files").read_bytes() == previous_manifest
+	else:
+		assert not product_boot_dir.exists()
 
 
 def test_depot_installPackage_icon(

@@ -181,6 +181,55 @@ def test_depot_package_lifecycle_events_follow_successful_operations(
 	]
 
 
+@pytest.mark.parametrize("has_previous", [False, True], ids=["first-install", "update"])
+def test_depot_package_lifecycle_events_ignore_failed_install_and_rollback(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+	has_previous: bool,
+) -> None:
+	"""Neither a failed install nor its database rollback publishes a lifecycle event."""
+	boot_dir = tmp_path / "boot" / "netboot_boot"
+	if has_previous:
+		write_netboot_source(package_dir, b"old")
+		backend.workbench_installPackage(package_dir.name)
+	write_netboot_source(package_dir, b"new")
+	(package_dir / "OPSI" / "postinst").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+
+	with (
+		patch.object(backend, "_send_messagebus_event", wraps=backend._send_messagebus_event) as send,
+		pytest.raises(BackendError, match="postinst"),
+	):
+		backend.workbench_installPackage(package_dir.name)
+
+	assert not [call for call in send.call_args_list if call.args[0].startswith("productOnDepot_")]
+	if has_previous:
+		assert (boot_dir / "kernel.x64").read_bytes() == b"old"
+		assert (boot_dir / "netboot_boot.files").is_file()
+	else:
+		assert not boot_dir.exists()
+
+
+def test_depot_package_lifecycle_events_ignore_lock_changes_and_failed_uninstall(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	"""Do not publish lifecycle events for standalone locks or an unsuccessful removal."""
+	write_netboot_source(package_dir)
+	backend.workbench_installPackage(package_dir.name)
+	product_on_depot = backend.productOnDepot_getObjects(productId="netboot_boot", depotId=get_depotserver_id())[0]
+
+	with patch.object(backend, "_send_messagebus_event", wraps=backend._send_messagebus_event) as send:
+		product_on_depot.setLocked(True)
+		backend.productOnDepot_updateObject(product_on_depot)
+		with pytest.raises(BackendError, match="locked"):
+			backend.depot_uninstallPackage("netboot_boot")
+		product_on_depot.setLocked(False)
+		backend.productOnDepot_updateObject(product_on_depot)
+
+	assert not [call for call in send.call_args_list if call.args[0].startswith("productOnDepot_")]
+
+
 def test_workbench_buildPackage(
 	backend: UnprotectedBackend,  # noqa: F811
 	tmp_path: Path,

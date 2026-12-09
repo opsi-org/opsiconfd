@@ -17,7 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from opsi.crypt.hash import FileHashAlgorithm
+from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.exception import BackendError
 from opsi.opsi.package import parse_package_content_file
 from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
@@ -220,28 +220,42 @@ def test_depot_installPackage_boot_dir(
 	control = CONTROLFILE.read_text(encoding="utf-8").replace("type: localboot", "type: netboot").replace("localboot_new", "netboot_boot")
 	(package_dir / "OPSI" / "control").write_text(control, encoding="utf-8")
 
-	def build_and_install(kernel: bytes | None, client_data: bool = True) -> None:
+	def build_and_install(kernel: bytes | None, client_data: bool = True, include_extra_boot_file: bool = False) -> None:
+		"""Build and install the next package version, optionally with an extra Boot file."""
 		if not client_data:
 			shutil.rmtree(package_dir / "CLIENT_DATA", ignore_errors=True)
 		shutil.rmtree(package_dir / "BOOT", ignore_errors=True)
 		if kernel is not None:
 			(package_dir / "BOOT").mkdir()
 			(package_dir / "BOOT" / "kernel.x64").write_bytes(kernel)
+			if include_extra_boot_file:
+				(package_dir / "BOOT" / "stale.file").write_bytes(b"stale")
 		backend.workbench_installPackage("netboot_boot")
+
+	def assert_boot_manifest(*filenames: str) -> None:
+		"""Check that the manifest accounts for exactly the expected files and bytes."""
+		product_boot_dir = boot_path / "netboot_boot"
+		entries = parse_package_content_file(product_boot_dir / "netboot_boot.files", hash_algorithm=FileHashAlgorithm.BLAKE3)
+		assert [entry.filename for entry in entries] == list(filenames)
+		for entry in entries:
+			path = product_boot_dir / entry.filename
+			assert entry.size == path.stat().st_size
+			assert entry.blake3sum == hash_file(path, algorithm=FileHashAlgorithm.BLAKE3)
 
 	with (
 		patch("opsiconfd.backend.rpc.depot.WORKBENCH_DIR", str(workbench_path)),
 		patch("opsiconfd.backend.rpc.depot.DEPOT_DIR", str(depot_path)),
 		patch("opsiconfd.backend.rpc.depot.PRODUCT_BOOT_DIR", str(boot_path)),
 	):
-		build_and_install(b"kernel-1")
+		build_and_install(b"kernel-1", include_extra_boot_file=True)
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-1"
+		assert_boot_manifest("kernel.x64", "stale.file")
 		assert not (depot_path / "netboot_boot" / "kernel.x64").exists()
 		assert not (depot_path / "netboot_boot" / "BOOT").exists()
 
-		(boot_path / "netboot_boot" / "stale.file").write_bytes(b"stale")
 		build_and_install(b"kernel-2")
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-2"
+		assert_boot_manifest("kernel.x64")
 		assert not (boot_path / "netboot_boot" / "stale.file").exists()
 		assert sorted(p.name for p in boot_path.iterdir()) == ["netboot_boot"]
 
@@ -255,6 +269,7 @@ def test_depot_installPackage_boot_dir(
 		# Package with BOOT only
 		build_and_install(b"kernel-4", client_data=False)
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-4"
+		assert_boot_manifest("kernel.x64")
 		assert (depot_path / "netboot_boot").is_dir()
 		assert not any((depot_path / "netboot_boot").iterdir())
 

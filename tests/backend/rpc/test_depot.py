@@ -385,14 +385,15 @@ def test_depot_installPackage_boot_dir(
 
 @pytest.mark.parametrize("has_previous", [False, True], ids=["first-install", "update"])
 @pytest.mark.parametrize(
-	("link_target", "reason"),
+	("entry_name", "link_target", "reason"),
 	[
-		(None, "Boot hash failed"),
-		("/kernel.x64", "absolute"),
-		("../kernel.x64", "leaves"),
-		("missing", "Broken"),
-		("bad-link", "Cyclic"),
-		("dir", "directory"),
+		("kernel.x64", None, "Boot hash failed"),
+		("bad-link", "/kernel.x64", "absolute"),
+		("bad-link", "../kernel.x64", "leaves"),
+		("bad-link", "missing", "Broken"),
+		("bad-link", "bad-link", "Cyclic"),
+		("bad-link", "dir", "directory"),
+		("netboot_boot.files", "/kernel.x64", "reserved manifest path"),
 	],
 )
 def test_depot_installPackage_rejects_incomplete_boot_manifest(
@@ -401,6 +402,7 @@ def test_depot_installPackage_rejects_incomplete_boot_manifest(
 	tmp_path: Path,
 	monkeypatch: pytest.MonkeyPatch,
 	has_previous: bool,
+	entry_name: str,
 	link_target: str | None,
 	reason: str,
 ) -> None:
@@ -424,11 +426,11 @@ def test_depot_installPackage_rejects_incomplete_boot_manifest(
 			extract(package, source, destination, **kwargs)
 			(destination / "BOOT" / "dir").mkdir()
 			assert link_target is not None
-			(destination / "BOOT" / "bad-link").symlink_to(link_target)
+			(destination / "BOOT" / entry_name).symlink_to(link_target)
 
 		monkeypatch.setattr(OpsiPackage, "extract_package_archives", extract_with_link)
 
-	with pytest.raises(BackendError, match=rf"{'kernel.x64' if link_target is None else 'bad-link'}.*{reason}"):
+	with pytest.raises(BackendError, match=rf"{entry_name}.*{reason}"):
 		backend.depot_installPackage(package_file)
 
 	if has_previous:

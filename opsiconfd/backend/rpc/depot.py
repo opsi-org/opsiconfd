@@ -969,7 +969,10 @@ class DepotserverPackageManager:
 					client_data = DirectoryReplacement(product_path)
 					boot_data = DirectoryReplacement(product_boot_path)
 					with (
-						lock_product(product, self._depot_id, force, (client_data, boot_data)) as (product_on_depot, previous_product_on_depot),
+						lock_product(product, self._depot_id, force, (client_data, boot_data)) as (
+							product_on_depot,
+							previous_product_on_depot,
+						),
 						client_data,
 						boot_data,
 					):
@@ -993,6 +996,9 @@ class DepotserverPackageManager:
 								with TempDir(base_dir=tmp_unpack_dir) as boot_staging:
 									# The shared writer derives the manifest name from the directory name.
 									boot_source = (tmp_unpack_dir / "BOOT").rename(boot_staging / product_id)
+									manifest_path = boot_source / f"{product_id}.files"
+									if manifest_path.is_symlink():
+										raise BackendIOError(f"Boot symlink '{manifest_path.name}' uses the reserved manifest path")
 									create_package_content_file(boot_source, hash_algorithm=FileHashAlgorithm.BLAKE3)
 									product_boot_path.parent.mkdir(parents=True, exist_ok=True)
 									boot_data.replace(boot_source)

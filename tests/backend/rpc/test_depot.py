@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import pytest
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.exception import BackendError
+from opsi.opsi.messagebus import EventMessage
 from opsi.opsi.package import OpsiPackage, parse_package_content_file
 from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
 
@@ -123,6 +124,61 @@ def test_depot_installPackage_publishes_manifest_with_boot_files(
 	assert sum(call.args[1] == boot_dir for call in replace.call_args_list) == 1
 	assert (boot_dir / "kernel.x64").read_bytes() == b"abc"
 	assert (boot_dir / manifest_name).read_bytes() != previous_manifest
+
+
+def test_depot_package_lifecycle_events_follow_successful_operations(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""Publish exactly one event after each successful operation and its file changes."""
+	product_id = "netboot_boot"
+	depot_id = get_depotserver_id()
+	boot_dir = tmp_path / "boot" / product_id
+	manifest = boot_dir / f"{product_id}.files"
+	events: list[tuple[str, bool]] = []
+
+	def capture_event(message: EventMessage) -> None:
+		"""Check the bus payload and observe the database and Boot state at publication."""
+		if not isinstance(message, EventMessage) or not message.event.startswith("productOnDepot_"):
+			return
+		assert message.channel == f"event:{message.event}"
+		assert message.data == {"productId": product_id, "productType": "NetbootProduct", "depotId": depot_id}
+		products = backend.productOnDepot_getObjects(depotId=depot_id, productId=product_id)
+		assert [product.locked for product in products] == ([] if message.event == "productOnDepot_deleted" else [False])
+		events.append((message.event, manifest.is_file()))
+
+	write_netboot_source(package_dir)
+	with (
+		patch.object(backend, "_messagebus_user_id", "service:worker:boot-test"),
+		patch("opsiconfd.backend.rpc.main.sync_send_message", side_effect=capture_event),
+	):
+		backend.workbench_installPackage(package_dir.name)
+		assert events == [("productOnDepot_created", True)]
+		backend.workbench_installPackage(package_dir.name)
+		assert events[-1] == ("productOnDepot_updated", True)
+
+		shutil.rmtree(package_dir / "BOOT")
+		control_file = package_dir / "OPSI" / "control"
+		control_file.write_text(control_file.read_text(encoding="utf-8").replace("version: 42.0", "version: 43.0"), encoding="utf-8")
+		backend.workbench_installPackage(package_dir.name)
+		assert events[-1] == ("productOnDepot_updated", False)
+		backend.depot_uninstallPackage(product_id)
+		assert not boot_dir.exists()
+
+		write_netboot_source(package_dir)
+		backend.workbench_installPackage(package_dir.name)
+		backend.depot_uninstallPackage(product_id, deleteFiles=False)
+		assert manifest.is_file()
+
+	assert events == [
+		("productOnDepot_created", True),
+		("productOnDepot_updated", True),
+		("productOnDepot_updated", False),
+		("productOnDepot_deleted", False),
+		("productOnDepot_created", True),
+		("productOnDepot_deleted", True),
+	]
 
 
 def test_workbench_buildPackage(

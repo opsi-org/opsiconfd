@@ -153,6 +153,23 @@ async def async_eval_script(client: AsyncRedis, script: str, keys: Iterable[str 
 		return await client.eval(script, len(keys), *keys, *args)
 
 
+async def async_hgetall_many(
+	client: AsyncRedis, keys: Iterable[str | bytes], batch_size: int = 500
+) -> list[dict[bytes, bytes] | Exception]:
+	"""
+	HGETALL of many keys, with one round trip per `batch_size` keys.
+	The result has the order of the keys, an error of a command (e.g. wrong key type) is returned instead of raised.
+	"""
+	keys = list(keys)
+	results: list[dict[bytes, bytes] | Exception] = []
+	for start in range(0, len(keys), batch_size):
+		async with client.pipeline(transaction=False) as pipe:
+			for key in keys[start : start + batch_size]:
+				pipe.hgetall(key)
+			results.extend(await pipe.execute(raise_on_error=False))
+	return results
+
+
 def retry_redis_call(func: Callable) -> Callable:
 	@functools.wraps(func)
 	def wrapper_retry(*args: Any, **kwargs: Any) -> Callable:

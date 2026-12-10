@@ -1415,7 +1415,16 @@ class OPSISession:
 		redis = await async_redis_client()
 		data = {}
 		try:
-			data = self.deserialize(await redis.hgetall(self.redis_key))
+			data = await redis.hgetall(self.redis_key)
+		except Exception as err:
+			logger.warning("Failed to load session: %s (%s / %s)", err, self.client_addr, self.user_agent)
+		return self.load_from_data(data)
+
+	def load_from_data(self, raw_data: dict[bytes, bytes]) -> bool:
+		"""Set the attributes from the redis hash of the session."""
+		data = {}
+		try:
+			data = self.deserialize(raw_data)  # ty: ignore[invalid-argument-type]
 		except Exception as err:
 			logger.warning("Failed to load session: %s (%s / %s)", err, self.client_addr, self.user_agent)
 

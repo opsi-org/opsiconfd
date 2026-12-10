@@ -13,7 +13,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Protocol
 
 from opsi.exception import BackendPermissionDeniedError
-from opsi.opsi.service.model.object import AuditLogEventType, ConfigState, ProductOnDepot
+from opsi.opsi.service.model.object import AuditLogEventType, ConfigState, Host, ProductOnDepot
 from opsi.opsi.service.model.type import (
 	to_bool,
 	to_host_id_list,
@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 
 CLIENT_READ_ONLY_CONFIG_IDS = ("monitoring.host_name",)
+CLIENT_DEPOT_CONFIG_ID = "clientconfig.depot.id"
+DEPOT_HOST_TYPES = ("OpsiDepotserver", "OpsiConfigserver")
 
 
 class RPCConfigStateMixin(Protocol):
@@ -157,43 +159,75 @@ class RPCConfigStateMixin(Protocol):
 		except Exception as err:
 			logger.error("Failed to write Config ConfigState audit log: %s", err, exc_info=True)
 
+	def _configState_getHostTypes(self: BackendProtocol, **filter: Any) -> dict[str, str]:
+		"""Get the types of the hosts matching the filter with a single query. The ACL of host_getObjects is applied."""
+		hosts = self._mysql.get_objects(
+			table="HOST", object_type=Host, ace=self._get_ace("host_getObjects"), attributes=["type"], filter=filter
+		)
+		return {host.id: host.getType() for host in hosts}
+
 	def _configState_getValues(
 		self: BackendProtocol,
 		config_ids: list[str] | str | None = None,
 		object_ids: list[str] | str | None = None,
 		with_defaults: bool = True,
+		host_types: dict[str, str] | None = None,
 	) -> dict[str, dict[str, list[Any]]]:
+		"""
+		Get the config values of the objects.
+
+		With `with_defaults` the default values of the configs are used and
+		clients inherit the config states of their depot (or of the configserver).
+
+		:param host_types: The types of the existing hosts of `object_ids` (all hosts if `object_ids` is empty),
+		if the caller already knows them. Saves a query.
+		"""
 		config_ids = to_string_list(config_ids or [])
 		# object_ids can contain depot IDs!
 		object_ids = to_object_id_list(object_ids or [])
 
 		res: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+		# Config states of objects which are only needed to resolve the values of the depots
+		depot_only_ids: set[str] = set()
+		config_states: list[ConfigState] | None = None
 		if with_defaults:
-			all_depot_ids = self.host_getIdents(returnType="str", type="OpsiDepotserver")
+			if host_types is None:
+				host_types = self._configState_getHostTypes(id=object_ids)
+			all_depot_ids = {host_id for host_id, host_type in host_types.items() if host_type in DEPOT_HOST_TYPES}
 			client_ids = [object_id for object_id in object_ids if object_id not in all_depot_ids]
 			configserver_id = get_configserver_id()
 			defaults = {c.id: c.defaultValues for c in self.config_getObjects(id=config_ids)}
-			res = {h: defaults.copy() for h in self.host_getIdents(returnType="str", id=object_ids)}
+			res = {host_id: defaults.copy() for host_id in host_types}
 			if not object_ids or client_ids:
 				client_id_to_depot_id = {
 					ctd.objectId: (ctd.values or [None])[0]
-					for ctd in self._configState_getObjects(objectId=client_ids, configId="clientconfig.depot.id")
+					for ctd in self._configState_getObjects(objectId=client_ids, configId=CLIENT_DEPOT_CONFIG_ID)
 				}
-				depot_values: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
 				depot_ids = list(set(client_id_to_depot_id.values()))
 				if configserver_id not in depot_ids:
 					depot_ids.append(configserver_id)
-				if depot_ids:
-					for config_state in self._configState_getObjects(configId=config_ids, objectId=depot_ids):
+				# One query for the config states of the depots and of the objects
+				depot_only_ids = set(depot_ids) - set(object_ids) if object_ids else set()
+				config_states = self._configState_getObjects(configId=config_ids, objectId=[*depot_ids, *object_ids] if object_ids else [])
+
+				depot_values: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+				for config_state in config_states:
+					if config_state.objectId in depot_ids:
 						depot_values[config_state.objectId][config_state.configId] = config_state.values or []
 
-				for host_id in self.host_getIdents(returnType="str", type="OpsiClient", id=client_ids):
+				for host_id, host_type in host_types.items():
+					if host_type != "OpsiClient":
+						continue
 					depot_id = client_id_to_depot_id.get(host_id) or configserver_id
 					if depot_id and depot_id in depot_values:
 						for cid, value in depot_values[depot_id].items():
 							res[host_id][cid] = value
 
-		for config_state in self._configState_getObjects(configId=config_ids, objectId=object_ids):
+		if config_states is None:
+			config_states = self._configState_getObjects(configId=config_ids, objectId=object_ids)
+		for config_state in config_states:
+			if config_state.objectId in depot_only_ids:
+				continue
 			res[config_state.objectId][config_state.configId] = config_state.values or []
 
 		return res
@@ -373,47 +407,58 @@ class RPCConfigStateMixin(Protocol):
 		The key does always exist but may be empty.
 		:rtype: [{"depotId": str, "alternativeDepotIds": [str, ], "clientId": str},]
 		"""
-		depotIds = depotIds or []
-		clientIds = clientIds or []
-		productIds = productIds or []
+		depotIds = to_host_id_list(depotIds or [])
+		clientIds = to_host_id_list(clientIds or [])
+		productIds = to_product_id_list(productIds or [])
 
-		depotIds = to_host_id_list(depotIds)
-		productIds = to_product_id_list(productIds)
+		# Depots and the configserver, with a single query
+		depot_types = self._configState_getHostTypes(type="OpsiDepotserver")
+		config_server_id = [host_id for host_id, host_type in depot_types.items() if host_type == "OpsiConfigserver"][0]  # noqa: RUF015
 
-		config_server_id = self.host_getIdents(type="OpsiConfigserver")[0]
-
-		depotIds = self.host_getIdents(type="OpsiDepotserver", id=depotIds)
-		if not depotIds:
+		selected_depot_ids = {host_id for host_id in depot_types if not depotIds or host_id in depotIds}
+		if not selected_depot_ids:
 			return []
-		depotIds: set[str] = set(depotIds)
 
-		clientIds = to_host_id_list(clientIds)
-		clientIds = self.host_getIdents(type="OpsiClient", id=clientIds)
-		if not clientIds:
+		client_types = self._configState_getHostTypes(type="OpsiClient", id=clientIds)
+		if not client_types:
 			return []
+		# Insertion ordered set, clients are removed when the depot is known
+		remaining_client_ids = dict.fromkeys(client_types)
+
+		# Clients which are not able to read the config states of other clients get the values of their own
+		value_client_id = self._get_client_id()
+		values = self._configState_getValues(
+			config_ids=[CLIENT_DEPOT_CONFIG_ID],
+			object_ids=[value_client_id] if value_client_id else list(client_types),
+			host_types=None if value_client_id else client_types,
+		)
 
 		used_depot_ids = set()
 		result = []
 
-		for client_id, configs in self.configState_getValues(config_ids=["clientconfig.depot.id"], object_ids=clientIds).items():
+		for client_id, configs in values.items():
 			try:
-				depotId = configs["clientconfig.depot.id"][0]
+				depotId = configs[CLIENT_DEPOT_CONFIG_ID][0]
 				if not depotId:
 					raise IndexError("Missing value")
 			except KeyError, IndexError:
 				logger.error("No depot server configured for client %s", client_id)
 				continue
 
-			clientIds.remove(client_id)
-			if depotId not in depotIds:
+			if client_id not in remaining_client_ids:
+				raise ValueError(f"Client {client_id!r} is not in the list of clients")
+			del remaining_client_ids[client_id]
+			if depotId not in selected_depot_ids:
 				continue
 
 			used_depot_ids.add(depotId)
 			result.append({"depotId": depotId, "clientId": client_id, "alternativeDepotIds": []})
 
-		if clientIds and (not depotIds or config_server_id in depotIds):
+		if remaining_client_ids and config_server_id in selected_depot_ids:
 			used_depot_ids.add(config_server_id)
-			result += [{"depotId": config_server_id, "clientId": client_id, "alternativeDepotIds": []} for client_id in clientIds]
+			result += [
+				{"depotId": config_server_id, "clientId": client_id, "alternativeDepotIds": []} for client_id in remaining_client_ids
+			]
 
 		if to_bool(masterOnly):
 			return result
@@ -426,6 +471,7 @@ class RPCConfigStateMixin(Protocol):
 				po_depots_by_depot_id_and_product_id[pod.depotId] = {pod.productId: pod}
 
 		p_hash = {}
+		depot_ids_by_product_string: dict[str, list[str]] = defaultdict(list)
 		for depotId, productOnDepotsByProductId in po_depots_by_depot_id_and_product_id.items():
 			product_string = [
 				f"|{productId};{productOnDepotsByProductId[productId].productVersion};{productOnDepotsByProductId[productId].packageVersion}"
@@ -433,13 +479,15 @@ class RPCConfigStateMixin(Protocol):
 			]
 
 			p_hash[depotId] = "".join(product_string)
+			depot_ids_by_product_string[p_hash[depotId]].append(depotId)
 
-		for used_depot_id in used_depot_ids:
-			p_string = p_hash.get(used_depot_id, "")
-			alternative_depot_ids = [depotId for (depotId, ps) in p_hash.items() if depotId != used_depot_id and p_string == ps]
-
-			for i, element in enumerate(result):
-				if element["depotId"] == used_depot_id:
-					result[i]["alternativeDepotIds"] = alternative_depot_ids
+		alternative_depot_ids_by_depot_id = {
+			used_depot_id: [
+				depot_id for depot_id in depot_ids_by_product_string.get(p_hash.get(used_depot_id, ""), []) if depot_id != used_depot_id
+			]
+			for used_depot_id in used_depot_ids
+		}
+		for element in result:
+			element["alternativeDepotIds"] = list(alternative_depot_ids_by_depot_id[element["depotId"]])
 
 		return result

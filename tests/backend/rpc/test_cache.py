@@ -12,15 +12,19 @@ from threading import Thread
 from unittest.mock import patch
 
 from opsiconfd.backend.rpc.cache import (
+	INDEX_SUFFIX,
 	rpc_cache_clear,
 	rpc_cache_info,
 	rpc_cache_load,
 	rpc_cache_store,
 )
+from opsiconfd.config import Config
+from opsiconfd.redis import redis_client
 from tests.utils import (  # noqa: F401
 	OpsiconfdTestClient,
 	clean_mysql,
 	clean_redis,
+	config,
 	delete_products_jsonrpc,
 	depot_jsonrpc,
 	get_dummy_products,
@@ -62,6 +66,46 @@ def test_cache_store_load_clear_info() -> None:
 	assert rpc_cache_load("cache1", "param1", 2) is None
 	assert rpc_cache_load("cache2") is None
 	assert not rpc_cache_info()
+
+
+def test_cache_clear_does_not_scan_keyspace(config: Config) -> None:  # noqa: F811
+	redis = redis_client()
+	index_key = f"{config.redis_key('rpccache')}:cache1:{INDEX_SUFFIX}"
+	# More entries than are deleted by one UNLINK call of the script
+	for num in range(2500):
+		rpc_cache_store("cache1", {"num": num}, num)
+	rpc_cache_store("cache2", {"other": True})
+	assert redis.zcard(index_key) == 2500
+	assert rpc_cache_info() == {"cache1": 2500, "cache2": 1}
+
+	with patch("opsiconfd.backend.rpc.cache.delete_recursively", side_effect=AssertionError("keyspace scan")):
+		rpc_cache_clear("cache1")
+	assert not redis.exists(index_key)
+	assert rpc_cache_load("cache1", 0) is None
+	assert rpc_cache_load("cache1", 2499) is None
+	assert rpc_cache_load("cache2") == {"other": True}
+	assert rpc_cache_info() == {"cache2": 1}
+
+	# Clearing an empty cache is fine
+	rpc_cache_clear("cache1")
+	rpc_cache_clear()
+	assert not rpc_cache_info()
+	assert not redis.exists(f"{config.redis_key('rpccache')}:cache2:{INDEX_SUFFIX}")
+
+
+def test_cache_index_removes_expired_entries(config: Config) -> None:  # noqa: F811
+	redis = redis_client()
+	index_key = f"{config.redis_key('rpccache')}:cache1:{INDEX_SUFFIX}"
+	with patch("opsiconfd.backend.rpc.cache.CACHE_EXPIRATION", 1):
+		rpc_cache_store("cache1", "old", 1)
+		assert redis.zcard(index_key) == 1
+		time.sleep(1.5)
+		# The index does not grow with expired entries
+		rpc_cache_store("cache1", "new", 2)
+		assert redis.zcard(index_key) == 1
+		assert rpc_cache_load("cache1", 1) is None
+		assert rpc_cache_load("cache1", 2) == "new"
+	rpc_cache_clear("cache1")
 
 
 def test_cache_expiration() -> None:

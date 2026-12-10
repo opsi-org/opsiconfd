@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable
@@ -29,6 +30,7 @@ from redis.asyncio import Connection as AsyncConnection
 from redis.asyncio import ConnectionPool as AsyncConnectionPool
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.connection import AbstractConnection
+from redis.exceptions import NoScriptError
 
 from opsiconfd.config import REDIS_CONECTION_TIMEOUT, config
 from opsiconfd.utils import normalize_ip_address
@@ -124,6 +126,31 @@ def ip_address_from_redis_key(key: str) -> str:
 		# ipv6
 		return key.replace(".", ":")
 	return key
+
+
+def script_sha(script: str) -> str:
+	return _script_shas.setdefault(script, hashlib.sha1(script.encode("utf-8")).hexdigest())
+
+
+_script_shas: dict[str, str] = {}
+
+
+def eval_script(client: Redis, script: str, keys: Iterable[str | bytes] = (), *args: Any) -> Any:
+	"""Run a lua script with EVALSHA, the script is only sent to redis if it is not cached there."""
+	keys = list(keys)
+	try:
+		return client.evalsha(script_sha(script), len(keys), *keys, *args)
+	except NoScriptError:
+		return client.eval(script, len(keys), *keys, *args)
+
+
+async def async_eval_script(client: AsyncRedis, script: str, keys: Iterable[str | bytes] = (), *args: Any) -> Any:
+	"""Run a lua script with EVALSHA, the script is only sent to redis if it is not cached there."""
+	keys = list(keys)
+	try:
+		return await client.evalsha(script_sha(script), len(keys), *keys, *args)
+	except NoScriptError:
+		return await client.eval(script, len(keys), *keys, *args)
 
 
 def retry_redis_call(func: Callable) -> Callable:

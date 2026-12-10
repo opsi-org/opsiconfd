@@ -63,7 +63,7 @@ from opsiconfd.auth.user import create_user_roles
 from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.config import config, opsi_config
 from opsiconfd.logging import get_logger
-from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
+from opsiconfd.redis import async_eval_script, async_redis_client, ip_address_to_redis_key
 from opsiconfd.utils import asyncio_create_task
 from opsiconfd.utils.cryptography import create_token_hash
 from opsiconfd.utils.modules import module_available
@@ -844,6 +844,29 @@ class SessionManager:
 		return session
 
 
+# KEYS[1] = set of the session ids of an address, ARGV[1] = session key prefix, ARGV[2] = current unix timestamp
+# Removes the ids of expired or missing sessions from the set and returns the number of valid sessions.
+COUNT_ADDRESS_SESSIONS_LUA_SCRIPT = """
+local now = tonumber(ARGV[2])
+local valid = 0
+local expired = {}
+for _, sid in ipairs(redis.call("SMEMBERS", KEYS[1])) do
+	local vals = redis.pcall("HMGET", ARGV[1] .. ":" .. sid, "max_age", "last_used")
+	local max_age = type(vals) == "table" and tonumber(vals[1]) or nil
+	local last_used = type(vals) == "table" and tonumber(vals[2]) or nil
+	if max_age and last_used and (max_age - (now - last_used)) >= 1 then
+		valid = valid + 1
+	else
+		expired[#expired + 1] = sid
+	end
+end
+for i = 1, #expired, 1000 do
+	redis.call("SREM", KEYS[1], unpack(expired, i, math.min(i + 999, #expired)))
+end
+return valid
+"""
+
+
 class OPSISession:
 	_serialization_attributes = (
 		"version",
@@ -1213,25 +1236,11 @@ class OPSISession:
 		session_count = 0
 		try:
 			redis = await async_redis_client()
-			now = unix_timestamp()
 			ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
-			sids_to_remove = set()
-			for sid_b in await redis.smembers(ip_key):
-				sid = sid_b.decode("utf-8")
-				validity = 0
-				try:
-					vals = await redis.hmget(f"{config.redis_key('session')}:{sid}", (b"max_age", b"last_used"))
-					if vals and vals[0] and vals[1]:
-						validity = int(int(vals[0]) - (now - int(vals[1])))
-				except Exception as err:
-					logger.debug(err)
-				if validity > 0:
-					session_count += 1
-				else:
-					sids_to_remove.add(sid)
-
-			if sids_to_remove:
-				await redis.srem(ip_key, *sids_to_remove)
+			# One round trip: count the valid sessions of the address and remove the expired ones
+			session_count = int(
+				await async_eval_script(redis, COUNT_ADDRESS_SESSIONS_LUA_SCRIPT, [ip_key], config.redis_key("session"), unix_timestamp())
+			)
 
 			if max_session_per_ip > 0 and session_count + 1 > max_session_per_ip:
 				error = (

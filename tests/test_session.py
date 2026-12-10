@@ -15,7 +15,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from opsi.crypt.hash import hash_password
 from opsi.opsi.service.model.object import (
 	AuditLog,
@@ -33,18 +33,20 @@ from opsiconfd import session as session_module
 from opsiconfd.application import app
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.auth.shares import resolve_share_path
-from opsiconfd.redis import async_redis_client
+from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
 from opsiconfd.session import AccessRole, OPSISession, SessionManager, SessionMiddleware, add_public_paths, get_required_access_role
 from opsiconfd.utils import asyncio_create_task
 
 from .utils import (  # noqa: F401
 	ADMIN_PASS,
 	ADMIN_USER,
+	Config,
 	OpsiconfdTestClient,
 	UnprotectedBackend,
 	backend,
 	clean_mysql,
 	clean_redis,
+	config,
 	get_config,
 	get_opsi_config,
 	test_client,
@@ -602,3 +604,40 @@ async def test_ip_address_in_domains_cached() -> None:
 		session_module.reset_networks_cache()
 		assert await session_module._ip_address_in_networks_or_domains("1.2.3.4", domains)
 		assert sorted(lookups) == sorted(domains)
+
+
+async def test_init_new_session_counts_valid_sessions_of_address(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	client_addr = "10.9.8.7"
+	ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(client_addr)}"
+	now = int(unix_timestamp())
+	sessions = {
+		"valid1": {"max_age": 3600, "last_used": now - 10},
+		"valid2": {"max_age": 60, "last_used": now - 30},
+		"expired": {"max_age": 60, "last_used": now - 120},
+		"just-expired": {"max_age": 60, "last_used": now - 60},
+		"invalid-values": {"max_age": "abc", "last_used": now},
+		"no-last-used": {"max_age": 3600},
+	}
+	try:
+		for session_id, data in sessions.items():
+			await redis.hset(f"{config.redis_key('session')}:{session_id}", mapping=data)  # ty: ignore[invalid-argument-type]
+		await redis.sadd(ip_key, *sessions, "missing")
+
+		# Two valid sessions, the limit is reached
+		with get_config({"max_session_per_ip": 2, "max_sessions_excludes": []}):
+			with pytest.raises(HTTPException) as exc_info:
+				await OPSISession(client_addr=client_addr).init_new_session()
+		assert exc_info.value.status_code == 403
+		# Expired and invalid sessions were removed from the set
+		assert {sid.decode() for sid in await redis.smembers(ip_key)} == {"valid1", "valid2"}
+
+		with get_config({"max_session_per_ip": 3, "max_sessions_excludes": []}):
+			session = OPSISession(client_addr=client_addr)
+			await session.init_new_session()
+			assert session.session_id
+		# Limit disabled
+		with get_config({"max_session_per_ip": 0, "max_sessions_excludes": []}):
+			await OPSISession(client_addr=client_addr).init_new_session()
+	finally:
+		await redis.unlink(ip_key, *[f"{config.redis_key('session')}:{session_id}" for session_id in sessions])

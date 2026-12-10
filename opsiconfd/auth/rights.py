@@ -7,6 +7,7 @@
 opsiconfd.auth.rights
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -16,6 +17,16 @@ from opsi.opsi.service.model.type import to_bool
 from opsiconfd.logging import get_logger
 
 logger = get_logger("opsiconfd.user-roles")
+
+
+@dataclass
+class RightsLookupCache:
+	"""Shared lookup data reused across many Rights/Role/User instantiations to avoid repeated backend queries."""
+
+	depots: list[str] | None = None
+	product_groups: list[str] | None = None
+	host_groups: list[str] | None = None
+	roles: list[str] | None = None
 
 
 class Terminals(StrEnum):
@@ -81,6 +92,7 @@ class Rights:
 		ssh_server_configuration: bool = True,
 		connect_terminal_forbidden: list[Terminals] | None = None,
 		message_of_the_day_forbidden: list[MessageTypes] | None = None,
+		lookup_cache: RightsLookupCache | None = None,
 	):
 		self.name = name
 		self.read_only = read_only
@@ -105,9 +117,17 @@ class Rights:
 		from opsiconfd.backend import get_unprotected_backend
 
 		self.backend = get_unprotected_backend()
-		depots = [depot.id for depot in self.backend.host_getObjects(type="OpsiDepotserver")]
-		product_groups = [group.id for group in self.backend.group_getObjects(type="ProductGroup")]
-		host_groups = [group.id for group in self.backend.group_getObjects(type="HostGroup")]
+		# Reuse cached depot/group/role lookups when creating many Rights objects at once (e.g. config_createRole)
+		self._lookup_cache = lookup_cache if lookup_cache is not None else RightsLookupCache()
+		if self._lookup_cache.depots is None:
+			self._lookup_cache.depots = [depot.id for depot in self.backend.host_getObjects(type="OpsiDepotserver")]
+		if self._lookup_cache.product_groups is None:
+			self._lookup_cache.product_groups = [group.id for group in self.backend.group_getObjects(type="ProductGroup")]
+		if self._lookup_cache.host_groups is None:
+			self._lookup_cache.host_groups = [group.id for group in self.backend.group_getObjects(type="HostGroup")]
+		depots = self._lookup_cache.depots
+		product_groups = self._lookup_cache.product_groups
+		host_groups = self._lookup_cache.host_groups
 		forbidden_terminals = [terminal.value for terminal in Terminals]
 		forbidden_message_types = [message_type.value for message_type in MessageTypes]
 
@@ -245,6 +265,6 @@ class Rights:
 		self.backend.config_updateObjects(list(self.configs.values()))
 
 	def get_roles(self) -> list[str]:
-		roles = [r.id.split(".")[2].strip("{}") for r in self.backend.config_getObjects(configId="user.role.*")]
-		roles.append("")
-		return roles
+		if self._lookup_cache.roles is None:
+			self._lookup_cache.roles = [r.id.split(".")[2].strip("{}") for r in self.backend.config_getObjects(configId="user.role.*")]
+		return [*self._lookup_cache.roles, ""]

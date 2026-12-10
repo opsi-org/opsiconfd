@@ -9,7 +9,7 @@ opsiconfd.auth.user
 
 from opsi.opsi.service.model.object import UnicodeConfig
 
-from opsiconfd.auth.rights import MessageTypes, Rights, Terminals
+from opsiconfd.auth.rights import MessageTypes, Rights, RightsLookupCache, Terminals
 from opsiconfd.auth.role import Role
 from opsiconfd.logging import get_logger
 
@@ -38,6 +38,7 @@ class User(Rights):
 		ssh_server_configuration: bool = True,
 		connect_terminal_forbidden: list[Terminals] | None = None,
 		message_of_the_day_forbidden: list[MessageTypes] | None = None,
+		lookup_cache: RightsLookupCache | None = None,
 	):
 		self.name = name
 		self.config_prefix = f"user.{{{self.name}}}"
@@ -59,6 +60,7 @@ class User(Rights):
 			ssh_server_configuration,
 			connect_terminal_forbidden,
 			message_of_the_day_forbidden,
+			lookup_cache,
 		)
 
 		self.read_configs()
@@ -66,7 +68,7 @@ class User(Rights):
 		# if a role is set, all values are set by the role
 		if role:
 			logger.debug("Creating user %s with role %s", name, role)
-			user_role = Role(name=role)
+			user_role = Role(name=role, lookup_cache=self._lookup_cache)
 			self.role = role
 			self.read_only = user_role.read_only
 			self.create_client = user_role.create_client
@@ -83,7 +85,9 @@ class User(Rights):
 			self.ssh_server_configuration = user_role.ssh_server_configuration
 			self.connect_terminal_forbidden = user_role.connect_terminal_forbidden
 			self.message_of_the_day_forbidden = user_role.message_of_the_day_forbidden
-			roles = {r.id.split(".")[2].strip("{}") for r in self.backend.config_getObjects(configId="user.role.*")}
+			if self._lookup_cache.roles is None:
+				self._lookup_cache.roles = [r.id.split(".")[2].strip("{}") for r in self.backend.config_getObjects(configId="user.role.*")]
+			roles = set(self._lookup_cache.roles)
 			self.configs["role"] = UnicodeConfig(
 				id=f"{self.config_prefix}.has_role",
 				multiValue=False,
@@ -100,7 +104,7 @@ class User(Rights):
 		self.create_configs()
 
 
-def create_user_roles(name: str, groups: set | None = None) -> None:
+def create_user_roles(name: str, groups: set | None = None, lookup_cache: RightsLookupCache | None = None) -> None:
 	from opsiconfd.backend import get_unprotected_backend
 
 	if groups is None:
@@ -129,7 +133,7 @@ def create_user_roles(name: str, groups: set | None = None) -> None:
 				role = str(group)
 				break
 
-	User(name=name, role=role)
+	User(name=name, role=role, lookup_cache=lookup_cache)
 
 
 def get_users() -> set[str]:

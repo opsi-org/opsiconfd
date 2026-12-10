@@ -210,11 +210,15 @@ class OpsiconfdApp(FastAPI):
 			try:
 				app_state = AppState.from_dict(msgpack.decode(msgpack_data))
 				if update_accomplished and not app_state.accomplished:
+					worker_keys = [key async for key in redis.scan_iter(f"{config.redis_key('state')}:workers:*", count=1000)]
 					accomplished = True
-					async for redis_key_b in redis.scan_iter(f"{config.redis_key('state')}:workers:*", count=1000):
-						if (await redis.hget(redis_key_b, "app_state")) != app_state.type.encode("utf-8"):
-							accomplished = False
-							break
+					if worker_keys:
+						# The app state of all workers in one round trip
+						async with redis.pipeline(transaction=False) as pipe:
+							for worker_key in worker_keys:
+								pipe.hget(worker_key, "app_state")
+							worker_states = await pipe.execute()
+						accomplished = all(state == app_state.type.encode("utf-8") for state in worker_states)
 					if accomplished:
 						app_state.accomplished = accomplished
 						await self.async_store_app_state_in_redis(app_state)

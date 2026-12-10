@@ -25,7 +25,7 @@ from opsiconfd.application import (
 	ShutdownState,
 	app,
 )
-from opsiconfd.redis import redis_client
+from opsiconfd.redis import async_redis_client, redis_client
 
 from .utils import (  # noqa: F401
 	ADMIN_PASS,
@@ -175,3 +175,29 @@ def test_maintenance(
 			print("Set shutdown state")
 			app.set_app_state(ShutdownState())
 			thread.join(5)
+
+
+async def test_load_app_state_accomplished_when_all_workers_have_the_state(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	worker_keys = [f"{config.redis_key('state')}:workers:test-node:{num}" for num in range(1, 4)]
+	try:
+		await app.async_store_app_state_in_redis(MaintenanceState(message="test"))
+		await redis.hset(worker_keys[0], "app_state", "maintenance")
+		await redis.hset(worker_keys[1], "app_state", "normal")
+		await redis.hset(worker_keys[2], "app_state", "maintenance")
+
+		# One worker has another state
+		state = await app.load_app_state_from_redis(update_accomplished=True)
+		assert state
+		assert state.type == "maintenance"
+		assert not state.accomplished
+
+		await redis.hset(worker_keys[1], "app_state", "maintenance")
+		state = await app.load_app_state_from_redis(update_accomplished=True)
+		assert state
+		assert state.accomplished
+		state = await app.load_app_state_from_redis()
+		assert state
+		assert state.accomplished
+	finally:
+		await redis.unlink(*worker_keys, app.app_state_redis_key)

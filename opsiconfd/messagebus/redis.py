@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from asyncio import Event, Lock, Task, create_task, sleep
 from asyncio.exceptions import CancelledError
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from logging import DEBUG
 from typing import TYPE_CHECKING, Any, Literal
@@ -190,6 +190,24 @@ async def send_message(message: Message, context: Any = None) -> None:
 		approximate=True,
 		fields=fields,
 	)
+
+
+def sync_send_messages(messages: Sequence[Message], context: Any = None) -> None:
+	"""Send messages with one redis roundtrip. The order of the messages is kept."""
+	prepared = []
+	for message in messages:
+		fields = _prepare_send_message(message, context)
+		logger.debug("Message to redis: %r", message)
+		if not message.channel:
+			raise ValueError("Channel not set")
+		prepared.append((f"{config.redis_key('messagebus')}:channels:{message.channel}", fields))
+
+	if not prepared:
+		return
+	with redis_client().pipeline(transaction=False) as pipeline:
+		for stream_key, fields in prepared:
+			pipeline.xadd(stream_key, maxlen=MAX_STREAM_LENGTH, approximate=True, fields=fields)
+		pipeline.execute()
 
 
 def sync_send_message(message: Message, context: Any = None) -> None:

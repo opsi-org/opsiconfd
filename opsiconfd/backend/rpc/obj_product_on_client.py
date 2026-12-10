@@ -166,16 +166,20 @@ class RPCProductOnClientMixin(Protocol):
 		if audit_candidates:
 			self._productOnClient_audit_action_request_set(audit_candidates)
 
-		for productOnClient in productOnClients:
-			data = {
-				"productId": productOnClient.productId,
-				"productType": productOnClient.productType,
-				"clientId": productOnClient.clientId,
-				"installationStatus": productOnClient.installationStatus,
-				"actionRequest": productOnClient.actionRequest,
-				"actionResult": productOnClient.actionResult,
-			}
-			self._send_messagebus_event("productOnClient_updated", data=data)
+		self._send_messagebus_events(
+			"productOnClient_updated",
+			[
+				{
+					"productId": productOnClient.productId,
+					"productType": productOnClient.productType,
+					"clientId": productOnClient.clientId,
+					"installationStatus": productOnClient.installationStatus,
+					"actionRequest": productOnClient.actionRequest,
+					"actionResult": productOnClient.actionResult,
+				}
+				for productOnClient in productOnClients
+			],
+		)
 		self.opsipxeconfd_product_on_clients_updated(productOnClients)
 
 	@rpc_method(check_acl=False)

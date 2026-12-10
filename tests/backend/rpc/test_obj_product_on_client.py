@@ -11,6 +11,7 @@ from pprint import pprint
 from typing import Any
 
 import pytest
+from opsi.opsi.messagebus import Message
 from opsi.opsi.service.model.object import (
 	AuditLog,
 	AuditLogEventType,
@@ -25,7 +26,8 @@ from opsi.opsi.service.model.object import (
 )
 
 from opsiconfd.backend.mysql import MySQLSession
-from opsiconfd.config import get_depotserver_id
+from opsiconfd.config import config, get_depotserver_id
+from opsiconfd.redis import redis_client
 from tests.utils import (  # noqa: F401
 	ADMIN_PASS,
 	ADMIN_USER,
@@ -80,6 +82,59 @@ def test_product_on_client_update_objects_audits_explicit_action_request(backend
 		("test-audit-product", client1.id, "setup"),
 		("test-audit-product", client2.id, "uninstall"),
 	]
+
+
+def test_product_on_client_update_objects_sends_events(backend: UnprotectedBackend, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+	monkeypatch.setattr(backend, "_messagebus_user_id", "service:worker:test")
+	client = OpsiClient(id="test-events-client-1.opsi.test")
+	backend.host_createObjects([client])
+	product_on_clients = [
+		ProductOnClient(
+			productId=f"test-events-product-{num}",
+			productType="LocalbootProduct",
+			clientId=client.id,
+			installationStatus="installed" if num % 2 else "not_installed",
+			actionRequest="setup" if num % 2 else None,
+			actionResult="successful" if num % 3 else None,
+		)
+		for num in range(1, 6)
+	]
+	redis = redis_client()
+	stream_key = f"{config.redis_key('messagebus')}:channels:event:productOnClient_updated"
+	redis.delete(stream_key)
+
+	def read_events() -> list[Message]:
+		return [Message.from_msgpack(fields[b"message"]) for _, fields in redis.xrange(stream_key)]
+
+	try:
+		backend.productOnClient_updateObjects(product_on_clients)
+		# One event per object, in the order of the objects
+		events = read_events()
+		assert [event.event for event in events] == ["productOnClient_updated"] * 5  # ty: ignore[missing-attribute]
+		assert all(event.channel == "event:productOnClient_updated" for event in events)
+		assert [event.data for event in events] == [  # ty: ignore[missing-attribute]
+			{
+				"productId": poc.productId,
+				"productType": poc.productType,
+				"clientId": poc.clientId,
+				"installationStatus": poc.installationStatus,
+				"actionRequest": poc.actionRequest,
+				"actionResult": poc.actionResult,
+			}
+			for poc in product_on_clients
+		]
+
+		# No events if events are disabled
+		redis.delete(stream_key)
+		with backend.events_disabled():
+			backend.productOnClient_updateObjects(product_on_clients)
+		assert not read_events()
+
+		# An empty update sends nothing
+		backend.productOnClient_updateObjects([])
+		assert not read_events()
+	finally:
+		redis.delete(stream_key)
 
 
 def test_product_on_client_update_objects_does_not_audit_omitted_action_request(backend: UnprotectedBackend) -> None:  # noqa: F811

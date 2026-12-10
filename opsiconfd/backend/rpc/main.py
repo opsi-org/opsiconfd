@@ -34,7 +34,7 @@ from opsiconfd.backend.rpc import MethodInterface
 from opsiconfd.config import config, get_depotserver_id, get_server_role
 from opsiconfd.logging import logger, secret_filter
 from opsiconfd.messagebus import get_user_id_for_service_worker
-from opsiconfd.messagebus.redis import sync_send_message
+from opsiconfd.messagebus.redis import sync_send_message, sync_send_messages
 from opsiconfd.worker import Worker
 
 from ..auth import RPCACE, RPCACE_ALLOW_ALL, acl_bypassed, read_acl_file
@@ -383,6 +383,16 @@ class Backend(
 				event=event,
 				data=data,
 			)
+		)
+
+	def _send_messagebus_events(self, event: str, data: list[dict[str, Any]]) -> None:
+		"""Send one event per entry of data, with one redis roundtrip."""
+		if not self.events_enabled or not self._messagebus_user_id:
+			return
+		if not event:
+			raise ValueError("Event must not be empty")
+		sync_send_messages(
+			[EventMessage(sender=self._messagebus_user_id, channel=f"event:{event}", event=event, data=entry) for entry in data]
 		)
 
 	def _execute_rpc_on_depot(self, depot_id: str, method: str, params: list[Any] | None = None) -> None:

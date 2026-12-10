@@ -25,9 +25,10 @@ from opsiconfd.messagebus.redis import (
 	create_session_channel,
 	get_websocket_connected_users,
 	send_message,
+	sync_send_messages,
 	update_websocket_count,
 )
-from opsiconfd.redis import async_redis_client, get_redis_connections
+from opsiconfd.redis import async_redis_client, get_redis_connections, redis_client
 from opsiconfd.session import OPSISession
 
 from .utils import (  # noqa: F401
@@ -612,3 +613,29 @@ async def test_get_websocket_connected_users_agent() -> None:
 	await update_websocket_count(agent, -1)
 	assert await get_websocket_connected_users(user_type="agent") == []
 	assert await get_websocket_connected_users(user_type="user") == ["admin-user"]
+
+
+def test_sync_send_messages(config: Config) -> None:  # noqa: F811
+	channel = "event:test-sync-send-messages"
+	stream_key = f"{config.redis_key('messagebus')}:channels:{channel}"
+	redis = redis_client()
+	messages = [Message(id=f"00000000-0000-4000-8000-00000000000{num}", type="test", sender="*", channel=channel) for num in range(1, 6)]
+	try:
+		sync_send_messages([])
+		assert not redis.exists(stream_key)
+
+		with patch("opsiconfd.messagebus.redis.redis_client", wraps=redis_client) as redis_client_mock:
+			sync_send_messages(messages, context=[1, 2])
+			# One connection and one pipeline for all messages
+			assert redis_client_mock.call_count == 1
+
+		entries = redis.xrange(stream_key)
+		assert [Message.from_msgpack(fields[b"message"]).id for _, fields in entries] == [message.id for message in messages]
+		assert all(b"context" in fields for _, fields in entries)
+
+		with pytest.raises(ValueError, match="Channel not set"):
+			sync_send_messages([messages[0], Message(id="00000000-0000-4000-8000-000000000009", type="test", sender="*", channel="")])
+		# Nothing was sent
+		assert redis.xlen(stream_key) == len(messages)
+	finally:
+		redis.delete(stream_key)

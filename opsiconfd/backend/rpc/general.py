@@ -10,11 +10,13 @@ opsiconfd.backend.rpc.extender
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import socket
+import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
@@ -58,7 +60,7 @@ from opsiconfd.diagnostic import get_diagnostic_data
 from opsiconfd.logging import logger
 from opsiconfd.ssl import get_ca_certs_as_pem, get_opsi_ca_cert_as_pem
 
-from . import rpc_method
+from . import FAST_PATH_MISS, rpc_method
 
 if TYPE_CHECKING:
 	from .protocol import BackendProtocol
@@ -85,6 +87,83 @@ def truncate_log_data(data: str, max_size: int) -> str:
 	if idx > 0:
 		data = data[: idx + 1]
 	return data
+
+
+LICENSING_INFO_CACHE_TTL = 3600  # seconds
+LICENSING_INFO_CACHE_TTL_JITTER = 0.1
+LICENSING_FILES_CHECK_INTERVAL = 5.0  # seconds
+
+
+class LicensingInfoCache:
+	"""
+	Process wide cache for the licensing information.
+
+	The files of the license pool are checked for changes at most every LICENSING_FILES_CHECK_INTERVAL seconds.
+	The TTL has a random jitter, so that the workers do not recalculate the information at the same time.
+	Only one thread calculates the information of a key, other threads wait for the result.
+	"""
+
+	def __init__(self) -> None:
+		self._lock = threading.Lock()
+		self._key_locks: dict[tuple[bool, bool, bool], threading.Lock] = {}
+		self._entries: dict[tuple[bool, bool, bool], tuple[float, dict[str, Any]]] = {}
+		self._generation = 0
+		self._files_checked_until = 0.0
+		# Serializes the modification check and the reload of the pool
+		self.files_lock = threading.Lock()
+
+	def clear(self) -> None:
+		with self._lock:
+			self._generation += 1
+			self._entries.clear()
+			self._files_checked_until = 0.0
+
+	def files_check_due(self) -> bool:
+		return time.monotonic() >= self._files_checked_until
+
+	def files_checked(self) -> None:
+		self._files_checked_until = time.monotonic() + LICENSING_FILES_CHECK_INTERVAL
+
+	def get(self, key: tuple[bool, bool, bool], *, recently_checked: bool = False) -> dict[str, Any] | None:
+		"""Never blocks. With `recently_checked` the entry is only returned if the files were checked recently."""
+		if recently_checked and self.files_check_due():
+			return None
+		entry = self._entries.get(key)
+		if entry and entry[0] > time.monotonic():
+			return entry[1]
+		return None
+
+	def get_or_calculate(self, key: tuple[bool, bool, bool], calculate: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+		info = self.get(key)
+		if info is not None:
+			return info
+		with self._lock:
+			key_lock = self._key_locks.setdefault(key, threading.Lock())
+		with key_lock:
+			info = self.get(key)
+			if info is not None:
+				return info
+			generation = self._generation
+			info = calculate()
+			ttl = LICENSING_INFO_CACHE_TTL * (1 - random.uniform(0, LICENSING_INFO_CACHE_TTL_JITTER))
+			with self._lock:
+				# Do not store the result if the cache was cleared in the meantime
+				if generation == self._generation:
+					self._entries[key] = (time.monotonic() + ttl, info)
+			return info
+
+
+licensing_info_cache = LicensingInfoCache()
+
+
+def _get_licensing_info_fast_path(
+	self: BackendProtocol, licenses: bool = False, legacy_modules: bool = False, dates: bool = False, allow_cache: bool = True
+) -> dict[str, Any] | object:
+	"""Answer from the cache without blocking, runs in the event loop."""
+	if not allow_cache:
+		return FAST_PATH_MISS
+	info = licensing_info_cache.get((bool(licenses), bool(legacy_modules), bool(dates)), recently_checked=True)
+	return FAST_PATH_MISS if info is None else info
 
 
 class RPCGeneralMixin(Protocol):
@@ -357,19 +436,16 @@ class RPCGeneralMixin(Protocol):
 				result.update({k: int(v or 0) for k, v in dict(res).items()})
 		return result
 
-	@lru_cache(maxsize=10)  # noqa: B019 - Backend is a long-lived singleton, no memory leak.
 	def _get_licensing_info(
 		self: BackendProtocol,
 		pool: OpsiLicensePool,
 		licenses: bool = False,
 		legacy_modules: bool = False,
 		dates: bool = False,
-		ttl_hash: int = 0,
 	) -> dict[str, Any]:
 		"""
 		Returns opsi licensing information.
 		"""
-		del ttl_hash  # ttl_hash is only used to invalidate the cache after a ttl
 		for config_id in ("client_limit_warning_percent", "client_limit_warning_absolute"):
 			try:
 				setattr(pool, config_id, int(self.config_getObjects(id=f"licensing.{config_id}")[0].getDefaultValues()[0]))
@@ -415,23 +491,29 @@ class RPCGeneralMixin(Protocol):
 				info["dates"][str(at_date)] = {"modules": pool.get_modules(at_date=at_date)}
 		return info
 
-	@rpc_method
+	@rpc_method(fast_path=_get_licensing_info_fast_path)
 	def backend_getLicensingInfo(
 		self: BackendProtocol, licenses: bool = False, legacy_modules: bool = False, dates: bool = False, allow_cache: bool = True
 	) -> dict[str, Any]:
 		pool = get_default_opsi_license_pool(
 			license_file_path=self.opsi_license_path, modules_file_path=self.opsi_modules_file, client_info=self._get_client_info
 		)
-		if not allow_cache or pool.modified():
-			self._get_licensing_info.cache_clear()
-		if pool.modified():
-			pool.load()
+		if not allow_cache:
+			licensing_info_cache.clear()
+		if not allow_cache or licensing_info_cache.files_check_due():
+			with licensing_info_cache.files_lock:
+				# Another thread may have checked the files while waiting for the lock
+				if not allow_cache or licensing_info_cache.files_check_due():
+					if pool.modified():
+						pool.load()
+						# Results which are being calculated with the old files are discarded
+						licensing_info_cache.clear()
+					licensing_info_cache.files_checked()
 
-		def get_ttl_hash(seconds: int = 3600) -> int:
-			"""Return the same value withing `seconds` time period"""
-			return round(time.time() / seconds)
-
-		return self._get_licensing_info(pool=pool, licenses=licenses, legacy_modules=legacy_modules, dates=dates, ttl_hash=get_ttl_hash())
+		return licensing_info_cache.get_or_calculate(
+			(bool(licenses), bool(legacy_modules), bool(dates)),
+			lambda: self._get_licensing_info(pool=pool, licenses=licenses, legacy_modules=legacy_modules, dates=dates),
+		)
 
 	@rpc_method
 	def backend_info(self: BackendProtocol) -> dict[str, Any]:

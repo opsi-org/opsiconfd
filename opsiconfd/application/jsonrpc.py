@@ -43,6 +43,7 @@ from starlette.concurrency import run_in_threadpool
 
 from opsiconfd import contextvar_client_session, server_timing
 from opsiconfd.backend import get_protected_backend, get_service_client, get_unprotected_backend
+from opsiconfd.backend.rpc import FAST_PATH_MISS
 from opsiconfd.config import DEPRECATED_RPC_CALL_EXPIRE_SECONDS, RPC_DEBUG_DIR, config, get_depotserver_id, get_server_role
 from opsiconfd.logging import logger
 from opsiconfd.messagebus import get_messagebus_worker_id
@@ -554,6 +555,16 @@ async def execute_rpc(request: JSONRPC20Request | JSONRPCRequest, backend: Unpro
 
 	method = getattr(backend, method_name)
 	if not iscoroutinefunction(method):
+		fast_path = getattr(method, "rpc_fast_path", None)
+		if fast_path:
+			# The fast path never blocks and is executed in the event loop, a thread pool hop is only needed on a miss
+			with server_timing("deserialize_objects"):
+				args, keywords = deserialize_params(request.params, method_interface)
+			with server_timing("method_execution"):
+				result = fast_path(method.__self__, *args, **keywords)
+			if result is not FAST_PATH_MISS:
+				with server_timing("serialize_objects"):
+					return serialize_result(result)
 		return await run_in_threadpool(execute_sync_method, method, request.params, method_interface)
 
 	with server_timing("deserialize_objects"):

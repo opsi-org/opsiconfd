@@ -64,6 +64,10 @@ For string attributes, "*" can be used as a wildcard.
 """
 
 
+# Result of a fast path function, if the request can not be answered by the fast path
+FAST_PATH_MISS = object()
+
+
 @dataclass(slots=True)
 class MethodInterface:
 	name: str
@@ -144,7 +148,18 @@ def rpc_method(
 	alternative_method: str | None = None,
 	use_cache: str | None = None,
 	clear_cache: str | None = None,
+	fast_path: Callable | None = None,
 ) -> Callable:
+	"""
+	Mark a function as RPC method.
+
+	Args:
+		fast_path: Optional function with the same signature as the method.
+			It is executed directly in the event loop, instead of executing the method in the thread pool.
+			It must never block (no I/O, no locks which are held during I/O).
+			It returns the result of the method or `FAST_PATH_MISS`, in this case the method is executed in the thread pool.
+	"""
+
 	def decorator(func: Callable) -> Callable:
 		func_name = getattr(func, "__name__", str(func))
 		if not func.__doc__:
@@ -203,6 +218,14 @@ def rpc_method(
 
 		if iscoroutinefunction(func):
 			wrapper = async_wrapper
+		elif fast_path:
+
+			def fast_path_wrapper(*args: Any, **kwargs: Any) -> Any:
+				if check_name:
+					args[0]._get_ace(check_name)
+				return fast_path(*args, **kwargs)
+
+			wrapper.rpc_fast_path = fast_path_wrapper  # ty: ignore[missing-attribute]
 
 		wrapper.rpc_interface = get_method_interface(  # ty: ignore[invalid-assignment]
 			func, deprecated=deprecated, drop_version=drop_version, alternative_method=alternative_method

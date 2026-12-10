@@ -246,9 +246,36 @@ class DumpedKey:
 def dump(redis_key: str, *, excludes: Iterable[str] | None = None) -> Generator[DumpedKey]:
 	excludes = excludes or []
 	client = redis_client()
-	for key in client.scan_iter(f"{redis_key}:*", count=1000):
-		assert isinstance(key, bytes)
-		key = key.decode("utf-8")
+
+	def dump_keys(keys: list[str]) -> Generator[DumpedKey]:
+		# DUMP and PTTL of a batch of keys in one round trip
+		with client.pipeline(transaction=False) as pipe:
+			for key in keys:
+				pipe.dump(key)
+				pipe.pttl(key)
+			results = pipe.execute()
+
+		for num, key in enumerate(keys):
+			value, pttl = results[2 * num], results[2 * num + 1]
+			if value is None:
+				# Key expired or was deleted after scan (e.g. session)
+				continue
+			if not isinstance(value, bytes):
+				raise TypeError(f"Invalid value type '{type(value)}' of key '{key}' (value={value!r})")
+
+			if pttl == -2:
+				# Key expired or was deleted after dump
+				continue
+			expires = None
+			if pttl >= 0:
+				expires = int(unix_timestamp(millis=True)) + pttl
+
+			yield DumpedKey(key, value, expires)
+
+	batch: list[str] = []
+	for key_b in client.scan_iter(f"{redis_key}:*", count=1000):
+		assert isinstance(key_b, bytes)
+		key = key_b.decode("utf-8")
 
 		exclude_key = False
 		for exclude in excludes:
@@ -258,22 +285,12 @@ def dump(redis_key: str, *, excludes: Iterable[str] | None = None) -> Generator[
 		if exclude_key:
 			continue
 
-		value = client.dump(key)
-		if value is None:
-			# Key expired or was deleted after scan (e.g. session)
-			continue
-		if not isinstance(value, bytes):
-			raise TypeError(f"Invalid value type '{type(value)}' of key '{key}' (value={value!r})")
-
-		pttl = client.pttl(key)
-		if pttl == -2:
-			# Key expired or was deleted after dump
-			continue
-		expires = None
-		if pttl >= 0:
-			expires = int(unix_timestamp(millis=True)) + pttl
-
-		yield DumpedKey(key, value, expires)
+		batch.append(key)
+		if len(batch) >= 500:
+			yield from dump_keys(batch)
+			batch = []
+	if batch:
+		yield from dump_keys(batch)
 
 
 def restore(dumped_keys: Iterable[DumpedKey]) -> None:

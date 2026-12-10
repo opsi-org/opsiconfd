@@ -9,10 +9,14 @@ test application.proxy
 
 import json
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest import mock
 from urllib.parse import urlparse
 
+import pytest
+from aiohttp import ClientSession
 from opsi.testing.helper import http_test_server
 
 from opsiconfd.application import app
@@ -63,6 +67,68 @@ def test_reverse_proxy_request(tmp_path: Path, test_client: OpsiconfdTestClient)
 		request = json.loads(log)
 
 		assert "authorization" in request["headers"]
+
+
+class TrackingClientSession(ClientSession):
+	instances: list[TrackingClientSession] = []  # noqa: RUF012
+
+	def __init__(self, *args: Any, **kwargs: Any) -> None:
+		super().__init__(*args, **kwargs)
+		TrackingClientSession.instances.append(self)
+
+
+def test_reverse_proxy_closes_client_session(tmp_path: Path, test_client: OpsiconfdTestClient) -> None:  # noqa: F811
+	log_file = tmp_path / "request.log"
+	TrackingClientSession.instances = []
+	with (
+		mock.patch("opsiconfd.application.proxy.ClientSession", TrackingClientSession),
+		http_test_server(log_file=str(log_file)) as server,
+	):
+		ReverseProxy(app, "/test_reverse_proxy_close", f"http://localhost:{server.port}")
+
+		# Successful request
+		res = test_client.get("/test_reverse_proxy_close/test/get", auth=(ADMIN_USER, ADMIN_PASS))
+		assert res.status_code == 200
+		assert len(TrackingClientSession.instances) == 1
+		assert TrackingClientSession.instances[0].closed
+
+		# Other errors than connection errors
+		with mock.patch.object(ClientSession, "_request", side_effect=TimeoutError("upstream timeout")):
+			try:
+				res = test_client.get("/test_reverse_proxy_close/test/get", auth=(ADMIN_USER, ADMIN_PASS))
+				assert res.status_code == 500
+			except TimeoutError:
+				pass
+		assert len(TrackingClientSession.instances) == 2
+		assert TrackingClientSession.instances[1].closed
+
+
+async def test_reverse_proxy_stream_response_closes_client_session() -> None:
+	async def content() -> AsyncIterator[bytes]:
+		yield b"data1"
+		yield b"data2"
+
+	# Complete response
+	client = TrackingClientSession()
+	assert [chunk async for chunk in ReverseProxy._stream_response(content(), client)] == [b"data1", b"data2"]
+	assert client.closed
+
+	# Response is not read completely (e.g. client disconnected)
+	client = TrackingClientSession()
+	stream = ReverseProxy._stream_response(content(), client)
+	assert await anext(stream) == b"data1"
+	await stream.aclose()
+	assert client.closed
+
+	# Error while reading the response of the upstream server
+	async def failing_content() -> AsyncIterator[bytes]:
+		yield b"data1"
+		raise ConnectionResetError("upstream closed connection")
+
+	client = TrackingClientSession()
+	with pytest.raises(ConnectionResetError):
+		_ = [chunk async for chunk in ReverseProxy._stream_response(failing_content(), client)]
+	assert client.closed
 
 
 def test_forward_cookie(tmp_path: Path, test_client: OpsiconfdTestClient) -> None:  # noqa: F811

@@ -18,8 +18,9 @@ from starlette.concurrency import run_in_threadpool
 
 from opsiconfd import contextvar_client_session
 from opsiconfd.audit_log import audit_log_event_enabled, config_audit_log
+from opsiconfd.auth.rights import RightsLookupCache
 from opsiconfd.auth.role import Role
-from opsiconfd.auth.user import User, create_user_roles, get_users
+from opsiconfd.auth.user import User
 from opsiconfd.logging import logger
 from opsiconfd.messagebus.redis import get_websocket_connected_users
 from opsiconfd.utils import asyncio_create_task
@@ -368,17 +369,25 @@ class RPCConfigMixin(Protocol):
 				)
 
 	@rpc_method(check_acl=False)
-	def config_createRole(self: BackendProtocol, name: str) -> None:
-		Role(name=name)
-		users = get_users()
-		for user in users:
-			create_user_roles(user)
+	def config_createRole(self: BackendProtocol, name: str, has_role: str = "") -> None:
+		lookup_cache = RightsLookupCache()
+		Role(name=name, has_role=has_role, lookup_cache=lookup_cache)
+		# Refresh every user's "has_role" dropdown to include the new role.
+		# This updates only the affected config in a single batch instead of rebuilding
+		# each user's full config set (which was very slow with many users).
+		roles = [*dict.fromkeys(r.id.split(".")[2].strip("{}") for r in self.config_getObjects(configId="user.role.*")), ""]
+		has_role_configs = self.config_getObjects(configId="user.{*}.has_role")
+		for config in has_role_configs:
+			config.possibleValues = roles
+		if has_role_configs:
+			self.config_updateObjects(has_role_configs)
 
 	@rpc_method(check_acl=False)
-	def config_createUser(self: BackendProtocol, name: str) -> None:
+	def config_createUser(self: BackendProtocol, name: str, has_role: str = "") -> None:
 		"""Create the user-specific configuration objects.
 
 		Args:
 			name: Name of the user whose configuration should be created.
+			has_role: Optional role name whose rights should be applied to the user.
 		"""
-		User(name=name)
+		User(name=name, role=has_role)

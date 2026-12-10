@@ -481,7 +481,8 @@ class SessionMiddleware:
 		with server_timing("session_handling") as timing:
 			session = scope["session"] = None
 			path = scope["path"]
-			logger.trace("SessionMiddleware %s", scope)
+			# The scope contains headers (authorization, cookies) with secrets
+			logger.confidential("SessionMiddleware %s", scope)
 
 			await check_network(client_addr)
 

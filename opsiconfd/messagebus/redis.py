@@ -27,7 +27,7 @@ from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.config import config
 from opsiconfd.logging import get_logger
 from opsiconfd.messagebus import check_channel_name
-from opsiconfd.redis import async_delete_recursively, async_redis_client, redis_client, redis_supports_xtrim_minid
+from opsiconfd.redis import async_delete_recursively, async_eval_script, async_redis_client, redis_client, redis_supports_xtrim_minid
 
 from . import get_user_id_for_host
 
@@ -263,25 +263,78 @@ async def session_channel(*, owner_id: str, purpose: str, session_id: str | None
 		await delete_channel(channel)
 
 
+# KEYS[1] = connection state (hash), KEYS[2] = index of the connected ids of the type (set)
+# ARGV[1] = increment, ARGV[2] = id
+UPDATE_WEBSOCKET_COUNT_LUA_SCRIPT = """
+local count = redis.call("HINCRBY", KEYS[1], "websocket_count", ARGV[1])
+if count > 0 then
+	redis.call("SADD", KEYS[2], ARGV[2])
+else
+	redis.call("SREM", KEYS[2], ARGV[2])
+end
+return count
+"""
+
+# ARGV[1] = connections key prefix, ARGV[2] = number of types, ARGV[3..] = types (e.g. clients), followed by the ids.
+# Without ids the index of the connected ids of every type is used (no scan of the keyspace).
+# The index is verified, ids without websocket connection are removed from it.
+GET_WEBSOCKET_CONNECTED_USERS_LUA_SCRIPT = """
+local user_ids = {}
+local num_types = tonumber(ARGV[2])
+local function connected(type, id)
+	local count = tonumber(redis.call("HGET", ARGV[1] .. ":" .. type .. ":" .. id, "websocket_count"))
+	return count ~= nil and count > 0
+end
+for t = 1, num_types do
+	local type = ARGV[2 + t]
+	if #ARGV > 2 + num_types then
+		for i = 3 + num_types, #ARGV do
+			if connected(type, ARGV[i]) then
+				user_ids[#user_ids + 1] = ARGV[i]
+			end
+		end
+	else
+		local index_key = ARGV[1] .. ":index:" .. type
+		for _, id in ipairs(redis.call("SMEMBERS", index_key)) do
+			if connected(type, id) then
+				user_ids[#user_ids + 1] = id
+			else
+				redis.call("SREM", index_key, id)
+			end
+		end
+	end
+end
+return user_ids
+"""
+
+WEBSOCKET_USER_TYPES = ("clients", "depots", "users", "agents")
+
+
 async def update_websocket_count(session: OPSISession, increment: int) -> None:
 	redis = await async_redis_client()
 
+	connections_key = f"{config.redis_key('messagebus')}:connections"
 	state_key = None
+	user_type = user_id = None
 	if session.host_id:
+		user_id = session.host_id
 		if session.host_type == "OpsiClient":
-			state_key = f"{config.redis_key('messagebus')}:connections:clients:{session.host_id}"
+			user_type = "clients"
 		elif session.host_type == "OpsiDepotserver":
-			state_key = f"{config.redis_key('messagebus')}:connections:depots:{session.host_id}"
+			user_type = "depots"
 	elif session.is_agent:
-		state_key = f"{config.redis_key('messagebus')}:connections:agents:{session.username}"
+		user_type, user_id = "agents", session.username
 	elif session.is_admin:
-		state_key = f"{config.redis_key('messagebus')}:connections:users:{session.username}"
+		user_type, user_id = "users", session.username
 
-	if not state_key:
+	if not user_type or not user_id:
 		return
+	state_key = f"{connections_key}:{user_type}:{user_id}"
 
 	try:
-		await redis.hincrby(state_key, "websocket_count", increment)
+		await async_eval_script(
+			redis, UPDATE_WEBSOCKET_COUNT_LUA_SCRIPT, [state_key, f"{connections_key}:index:{user_type}"], increment, user_id
+		)
 	except Exception as err:
 		logger.error("Failed to update messagebus websocket count: %s", err, exc_info=True)
 
@@ -291,31 +344,15 @@ async def get_websocket_connected_users(
 ) -> list[str]:
 	redis = await async_redis_client()
 
-	base_key = f"{config.redis_key('messagebus')}:connections:{user_type + 's' if user_type else '*'}"
-	search_key = [f"{base_key}:{user_id}" for user_id in user_ids] if user_ids else [f"{base_key}:*"]
-	lua_script = """
-		local user_ids = {};
-		for i = 1, #ARGV do
-			local search_base = ARGV[i];
-			local keys = {search_base};
-			if string.match(search_base, "*") then
-				local table = redis.pcall('SCAN', 0, 'MATCH', search_base, 'COUNT', 1000000);
-				keys = table[2];
-			end;
-			for j = 1, #keys do
-				local count = tonumber(redis.pcall('HGET', keys[j], 'websocket_count'));
-				if (count ~= nil and count > 0) then
-					local user_id = string.match(keys[j], ":([^:]+)$")
-					user_ids[#user_ids + 1] = user_id;
-				end;
-			end;
-		end;
-		return user_ids;
-	"""
-	res: list[bytes] = await redis.eval(
-		lua_script,
-		0,
-		*search_key,
+	types = [f"{user_type}s"] if user_type else list(WEBSOCKET_USER_TYPES)
+	res: list[bytes] = await async_eval_script(
+		redis,
+		GET_WEBSOCKET_CONNECTED_USERS_LUA_SCRIPT,
+		[],
+		f"{config.redis_key('messagebus')}:connections",
+		len(types),
+		*types,
+		*(user_ids or []),
 	)
 	if not res:
 		return []

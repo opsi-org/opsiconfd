@@ -615,6 +615,44 @@ async def test_get_websocket_connected_users_agent() -> None:
 	assert await get_websocket_connected_users(user_type="user") == ["admin-user"]
 
 
+async def test_get_websocket_connected_users_uses_index(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	connections_key = f"{config.redis_key('messagebus')}:connections"
+	sessions = []
+	for num in range(300):
+		session = OPSISession(f"172.17.{num // 250}.{num % 250 + 1}")
+		session.host_type = "OpsiClient"
+		session.host_id = f"index-client-{num}.opsi.test"
+		sessions.append(session)
+		await update_websocket_count(session, 1)
+	await update_websocket_count(sessions[0], 1)
+
+	assert await redis.scard(f"{connections_key}:index:clients") == 300
+	assert await get_websocket_connected_users(user_type="client") == sorted(f"index-client-{num}.opsi.test" for num in range(300))
+
+	# Counter 2 -> 1 -> 0: removed from the index only when the last connection is closed
+	await update_websocket_count(sessions[0], -1)
+	assert await redis.sismember(f"{connections_key}:index:clients", "index-client-0.opsi.test")
+	await update_websocket_count(sessions[0], -1)
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-0.opsi.test")
+	assert "index-client-0.opsi.test" not in await get_websocket_connected_users(user_type="client")
+	assert await redis.hget(f"{connections_key}:clients:index-client-0.opsi.test", "websocket_count") == b"0"
+
+	# Stale index entries (e.g. counter changed otherwise) are ignored and removed
+	await redis.hset(f"{connections_key}:clients:index-client-1.opsi.test", "websocket_count", 0)
+	await redis.sadd(f"{connections_key}:index:clients", "index-client-without-state.opsi.test")
+	connected = await get_websocket_connected_users(user_type="client")
+	assert len(connected) == 298
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-1.opsi.test")
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-without-state.opsi.test")
+
+	# Other users and types are not affected
+	assert await get_websocket_connected_users(user_type="depot") == []
+	assert await get_websocket_connected_users(user_ids=["index-client-5.opsi.test", "index-client-0.opsi.test"]) == [
+		"index-client-5.opsi.test"
+	]
+
+
 def test_sync_send_messages(config: Config) -> None:  # noqa: F811
 	channel = "event:test-sync-send-messages"
 	stream_key = f"{config.redis_key('messagebus')}:channels:{channel}"

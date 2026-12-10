@@ -927,7 +927,9 @@ def test_messagebus_connected_clients_agent_ids(config: Config, test_client: Ops
 	redis = redis_client()
 	prefix = f"{config.redis_key('messagebus')}:connections"
 	redis.hincrby(f"{prefix}:agents:agent-user3", "websocket_count", 1)
+	redis.sadd(f"{prefix}:index:agents", "agent-user3")
 	redis.hincrby(f"{prefix}:users:admin-user3", "websocket_count", 1)
+	redis.sadd(f"{prefix}:index:users", "admin-user3")
 
 	res = test_client.get("/admin/messagebus-connected-clients", auth=(ADMIN_USER, ADMIN_PASS))
 	assert res.status_code == 200

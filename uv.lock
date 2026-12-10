@@ -1238,7 +1238,7 @@ requires-dist = [
     { name = "pysaml2", specifier = ">=7.5.5" },
     { name = "python-magic", specifier = ">=0.4" },
     { name = "python-multipart", specifier = ">=0.0" },
-    { name = "python-opsi", git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7a997a5218e5d75141fd91c609e57b86966f857c" },
+    { name = "python-opsi", specifier = ">=4.3.38.0" },
     { name = "qrcode", specifier = ">=8.0" },
     { name = "redis", specifier = ">=8.1" },
     { name = "rich", specifier = ">=13.0" },
@@ -1790,8 +1790,8 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.37.6"
-source = { git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7a997a5218e5d75141fd91c609e57b86966f857c#7a997a5218e5d75141fd91c609e57b86966f857c" }
+version = "4.3.38.0"
+source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
     { name = "argon2-cffi" },
@@ -1825,6 +1825,10 @@ dependencies = [
     { name = "websocket-client" },
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
+]
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.0.tar.gz", hash = "sha256:e836cc6e94e86d78c8af72b09dcba5840cad4552bcb7293407752cc9dd1b7563" }
+wheels = [
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.0-py3-none-any.whl", hash = "sha256:ae0b2131255b8d061ec701713c02f3d8696e0916ba78f4a1a85461e5a4cb7b20" },
 ]
 
 [[package]]

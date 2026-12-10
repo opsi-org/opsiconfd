@@ -56,7 +56,7 @@ dependencies = [
 	"pydantic-extra-types>=2.10.6",
 	"argon2-cffi>=25.1.0",
 	"ldap3>=2.9.1",
-	"python-opsi>=4.3.37.6",
+	"python-opsi>=4.3.38.0",
 	"pysaml2>=7.5.5",
 	"pillow>=13.0.0",
 ]
@@ -113,10 +113,6 @@ index-strategy = "unsafe-best-match"
 package = true
 # pysaml2 pins xmlschema<3 (-> elementpath<5), but only elementpath>=5.1 supports Unicode 17 (Python 3.15)
 override-dependencies = ["xmlschema>=4.3.2", "elementpath>=5.1.4"]
-
-[tool.uv.sources]
-# Remove this pin once python-opsi releases the Boot manifest and lifecycle events.
-python-opsi = { git = "https://gitlab.uib.gmbh/uib/python-opsi.git", rev = "7a997a5218e5d75141fd91c609e57b86966f857c" }
 
 [tool.ruff]
 line-length = 140

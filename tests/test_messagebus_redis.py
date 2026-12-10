@@ -8,6 +8,7 @@ opsiconfd.messagebus.redis tests
 """
 
 import asyncio
+import threading
 from random import randint
 from typing import Any
 from unittest.mock import patch
@@ -25,9 +26,10 @@ from opsiconfd.messagebus.redis import (
 	create_session_channel,
 	get_websocket_connected_users,
 	send_message,
+	sync_send_messages,
 	update_websocket_count,
 )
-from opsiconfd.redis import async_redis_client, get_redis_connections
+from opsiconfd.redis import async_redis_client, get_redis_connections, redis_client
 from opsiconfd.session import OPSISession
 
 from .utils import (  # noqa: F401
@@ -612,3 +614,81 @@ async def test_get_websocket_connected_users_agent() -> None:
 	await update_websocket_count(agent, -1)
 	assert await get_websocket_connected_users(user_type="agent") == []
 	assert await get_websocket_connected_users(user_type="user") == ["admin-user"]
+
+
+async def test_get_websocket_connected_users_uses_index(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	connections_key = f"{config.redis_key('messagebus')}:connections"
+	sessions = []
+	for num in range(300):
+		session = OPSISession(f"172.17.{num // 250}.{num % 250 + 1}")
+		session.host_type = "OpsiClient"
+		session.host_id = f"index-client-{num}.opsi.test"
+		sessions.append(session)
+		await update_websocket_count(session, 1)
+	await update_websocket_count(sessions[0], 1)
+
+	assert await redis.scard(f"{connections_key}:index:clients") == 300
+	assert await get_websocket_connected_users(user_type="client") == sorted(f"index-client-{num}.opsi.test" for num in range(300))
+
+	# Counter 2 -> 1 -> 0: removed from the index only when the last connection is closed
+	await update_websocket_count(sessions[0], -1)
+	assert await redis.sismember(f"{connections_key}:index:clients", "index-client-0.opsi.test")
+	await update_websocket_count(sessions[0], -1)
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-0.opsi.test")
+	assert "index-client-0.opsi.test" not in await get_websocket_connected_users(user_type="client")
+	assert await redis.hget(f"{connections_key}:clients:index-client-0.opsi.test", "websocket_count") == b"0"
+
+	# Stale index entries (e.g. counter changed otherwise) are ignored and removed
+	await redis.hset(f"{connections_key}:clients:index-client-1.opsi.test", "websocket_count", 0)
+	await redis.sadd(f"{connections_key}:index:clients", "index-client-without-state.opsi.test")
+	connected = await get_websocket_connected_users(user_type="client")
+	assert len(connected) == 298
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-1.opsi.test")
+	assert not await redis.sismember(f"{connections_key}:index:clients", "index-client-without-state.opsi.test")
+
+	# Other users and types are not affected
+	assert await get_websocket_connected_users(user_type="depot") == []
+	assert await get_websocket_connected_users(user_ids=["index-client-5.opsi.test", "index-client-0.opsi.test"]) == [
+		"index-client-5.opsi.test"
+	]
+
+
+def test_sync_send_messages(config: Config) -> None:  # noqa: F811
+	channel = "event:test-sync-send-messages"
+	stream_key = f"{config.redis_key('messagebus')}:channels:{channel}"
+	redis = redis_client()
+	messages = [Message(id=f"00000000-0000-4000-8000-00000000000{num}", type="test", sender="*", channel=channel) for num in range(1, 6)]
+	try:
+		sync_send_messages([])
+		assert not redis.exists(stream_key)
+
+		with patch("opsiconfd.messagebus.redis.redis_client", wraps=redis_client) as redis_client_mock:
+			sync_send_messages(messages, context=[1, 2])
+			# One connection and one pipeline for all messages
+			assert redis_client_mock.call_count == 1
+
+		entries = redis.xrange(stream_key)
+		assert [Message.from_msgpack(fields[b"message"]).id for _, fields in entries] == [message.id for message in messages]
+		assert all(b"context" in fields for _, fields in entries)
+
+		with pytest.raises(ValueError, match="Channel not set"):
+			sync_send_messages([messages[0], Message(id="00000000-0000-4000-8000-000000000009", type="test", sender="*", channel="")])
+		# Nothing was sent
+		assert redis.xlen(stream_key) == len(messages)
+	finally:
+		redis.delete(stream_key)
+
+
+async def test_cleanup_channels_does_not_block_event_loop(backend: UnprotectedBackend) -> None:  # noqa: F811
+	threads = []
+	host_get_objects = backend.host_getObjects
+
+	def get_objects(*args: Any, **kwargs: Any) -> Any:
+		threads.append(threading.current_thread())
+		return host_get_objects(*args, **kwargs)
+
+	with patch.object(backend, "host_getObjects", get_objects):
+		await cleanup_channels()
+	assert threads
+	assert threading.current_thread() not in threads

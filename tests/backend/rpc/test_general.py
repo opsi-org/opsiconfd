@@ -10,10 +10,13 @@ test opsiconfd.backend.rpc.general
 import os
 import pwd
 import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
@@ -22,6 +25,8 @@ from opsi.opsi.licensing import OpsiLicense, OpsiLicensePool, generate_key_pair,
 from opsi.opsi.licensing._licensing import OPSI_CLIENT_INACTIVE_AFTER
 from opsi.opsi.service.model.object import LocalbootProduct, OpsiClient, ProductOnClient, User
 
+from opsiconfd.backend.rpc import FAST_PATH_MISS
+from opsiconfd.backend.rpc.general import licensing_info_cache
 from opsiconfd.utils.cryptography import decrypt
 from tests.utils import (  # noqa: F401
 	ADMIN_PASS,
@@ -434,6 +439,98 @@ def test_backend_getLicensingInfo(
 	modules_file.unlink()
 	modules_file.mkdir()
 	backend.backend_getLicensingInfo(allow_cache=False)
+
+
+def test_backend_getLicensingInfo_cache(backend: UnprotectedBackend) -> None:  # noqa: F811
+	licensing_info_cache.clear()
+	pool = get_default_opsi_license_pool()
+	with (
+		patch.object(backend, "_get_licensing_info", MagicMock(wraps=backend._get_licensing_info)) as get_info,
+		patch.object(pool, "modified", MagicMock(wraps=pool.modified)) as modified,
+	):
+		info = backend.backend_getLicensingInfo()
+		assert backend.backend_getLicensingInfo() is info
+		assert backend.backend_getLicensingInfo(licenses=True) is not info
+		assert get_info.call_count == 2
+		# The files are not checked for every request
+		assert modified.call_count == 1
+
+		# allow_cache=False recalculates
+		assert backend.backend_getLicensingInfo(allow_cache=False) is not info
+		assert get_info.call_count == 3
+		assert modified.call_count == 2
+
+		# A changed file invalidates the cache after the check interval
+		info = backend.backend_getLicensingInfo()
+		modified.side_effect = [True]
+		with patch.object(pool, "load") as load:
+			licensing_info_cache._files_checked_until = 0
+			assert backend.backend_getLicensingInfo() is not info
+			load.assert_called_once()
+		assert get_info.call_count == 4
+
+
+def test_backend_getLicensingInfo_single_flight(backend: UnprotectedBackend) -> None:  # noqa: F811
+	licensing_info_cache.clear()
+	get_licensing_info = backend._get_licensing_info
+	calls = []
+
+	def slow_get_licensing_info(*args: Any, **kwargs: Any) -> dict[str, Any]:
+		calls.append(1)
+		time.sleep(0.5)
+		return get_licensing_info(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+	with patch.object(backend, "_get_licensing_info", slow_get_licensing_info):
+		with ThreadPoolExecutor(max_workers=10) as executor:
+			results = list(executor.map(lambda _: backend.backend_getLicensingInfo(), range(10)))
+	assert len(calls) == 1
+	assert all(result is results[0] for result in results)
+
+
+def test_backend_getLicensingInfo_fast_path(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	backend: UnprotectedBackend,  # noqa: F811
+) -> None:
+	licensing_info_cache.clear()
+	test_client.auth = (ADMIN_USER, ADMIN_PASS)
+	# Needs the thread pool as long as there is no cached result
+	main_thread = threading.current_thread()
+	execute_threads = []
+
+	def execute_sync_method(method: Any, params: Any, method_interface: Any) -> Any:
+		execute_threads.append(threading.current_thread())
+		return orig_execute_sync_method(method, params, method_interface)
+
+	from opsiconfd.application import jsonrpc
+
+	orig_execute_sync_method = jsonrpc.execute_sync_method
+	with patch.object(jsonrpc, "execute_sync_method", execute_sync_method):
+		first = test_client.jsonrpc20("backend_getLicensingInfo", [False, False, False])
+		assert len(execute_threads) == 1
+		assert execute_threads[0] is not main_thread
+
+		# The cached result is returned without the thread pool
+		for params in ([], [False, False, False, True], {"licenses": False}):
+			assert test_client.jsonrpc20("backend_getLicensingInfo", params)["result"] == first["result"]
+		assert len(execute_threads) == 1
+
+		# Other parameters and allow_cache=False are not covered by the fast path
+		test_client.jsonrpc20("backend_getLicensingInfo", [True])
+		test_client.jsonrpc20("backend_getLicensingInfo", [False, False, False, False])
+		assert len(execute_threads) == 3
+
+
+def test_backend_getLicensingInfo_fast_path_miss(backend: UnprotectedBackend) -> None:  # noqa: F811
+	licensing_info_cache.clear()
+	fast_path = backend.backend_getLicensingInfo.rpc_fast_path
+	assert fast_path(backend) is FAST_PATH_MISS
+	info = backend.backend_getLicensingInfo()
+	assert fast_path(backend) is info
+	assert fast_path(backend, allow_cache=False) is FAST_PATH_MISS
+	assert fast_path(backend, licenses=True) is FAST_PATH_MISS
+	# Expired file check
+	licensing_info_cache._files_checked_until = 0
+	assert fast_path(backend) is FAST_PATH_MISS
 
 
 @pytest.mark.parametrize(

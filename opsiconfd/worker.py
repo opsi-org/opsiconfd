@@ -491,9 +491,9 @@ class Worker(WorkerInfo, UvicornServer):
 			# server adds additional keys like "encoded_headers" on start
 			if value is not None:
 				setattr(self.config, key, value)
-		from opsiconfd.session import _ip_address_in_networks_or_domains
+		from opsiconfd.session import reset_networks_cache
 
-		_ip_address_in_networks_or_domains.cache_clear()
+		reset_networks_cache()
 		init_logging(log_mode=config.log_mode, is_worker=True)
 		memory_cleanup()
 		load_auth_module.cache_clear()

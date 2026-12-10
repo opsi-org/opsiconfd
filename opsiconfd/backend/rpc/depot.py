@@ -17,6 +17,8 @@ import os
 import random
 import re
 import shutil
+import threading
+import time
 import uuid
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -59,12 +61,14 @@ from opsiconfd import __version__, contextvar_client_session
 from opsiconfd.backend.rpc import rpc_method
 from opsiconfd.config import BOOT_DIR, DEPOT_DIR, PACKAGE_SCRIPT_TIMEOUT, PRODUCT_BOOT_DIR, TMP_DIR, WORKBENCH_DIR, config, opsi_config
 from opsiconfd.logging import logger
-from opsiconfd.redis import decode_redis_result, redis_client, redis_lock
+from opsiconfd.redis import eval_script, redis_client
 from opsiconfd.utils import get_disk_usage, get_file_md5sum
 
 if TYPE_CHECKING:
 	from types import TracebackType
 	from typing import Self
+
+	from redis import Redis
 
 	from opsiconfd.backend.rpc.protocol import BackendProtocol
 ALLOWED_SERVER_DATA = (
@@ -85,6 +89,65 @@ TRANSFER_SLOT_CONFIGS = {
 }
 TRANSFER_SLOT_MAX = 1000
 TRANSFER_SLOT_RETENTION_TIME = 60
+TRANSFER_SLOT_MAX_CACHE_TTL = 10.0
+
+# Transfer slots are kept in one sorted set per depot and slot type.
+# Member: "<host_id>:<slot_id>", score: expiry time in milliseconds (redis server time).
+# A slot is valid as long as its score is greater than the current redis server time.
+TRANSFER_SLOT_NOW_LUA = """
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+"""
+
+# KEYS[1] = slot set, ARGV[1] = retention in ms, ARGV[2] = max slots (-1 = unknown), ARGV[3] = member
+# Returns 1 if the slot was acquired or renewed, 0 if no slot is available and
+# -1 if the slot is not held yet and max slots is needed to decide.
+TRANSFER_SLOT_ACQUIRE_SCRIPT = (
+	TRANSFER_SLOT_NOW_LUA
+	+ """
+local retention = tonumber(ARGV[1])
+local max_slots = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+if redis.call('ZSCORE', KEYS[1], ARGV[3]) then
+	redis.call('ZADD', KEYS[1], now + retention, ARGV[3])
+	redis.call('PEXPIRE', KEYS[1], retention * 2)
+	return 1
+end
+if max_slots < 0 then
+	return -1
+end
+if redis.call('ZCARD', KEYS[1]) < max_slots then
+	redis.call('ZADD', KEYS[1], now + retention, ARGV[3])
+	redis.call('PEXPIRE', KEYS[1], retention * 2)
+	return 1
+end
+return 0
+"""
+)
+
+# KEYS = slot sets. Returns the number of valid slots in all sets.
+TRANSFER_SLOT_COUNT_SCRIPT = (
+	TRANSFER_SLOT_NOW_LUA
+	+ """
+local count = 0
+for _, key in ipairs(KEYS) do
+	count = count + redis.call('ZCOUNT', key, '(' .. now, '+inf')
+end
+return count
+"""
+)
+
+# KEYS = slot sets. Returns for every set the list of valid members.
+TRANSFER_SLOT_LIST_SCRIPT = (
+	TRANSFER_SLOT_NOW_LUA
+	+ """
+local result = {}
+for _, key in ipairs(KEYS) do
+	table.insert(result, redis.call('ZRANGEBYSCORE', key, '(' .. now, '+inf'))
+end
+return result
+"""
+)
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
 
@@ -105,7 +168,7 @@ def exchange_paths(path_a: Path, path_b: Path) -> bool:
 	"""
 	try:
 		renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-	except (OSError, AttributeError):
+	except OSError, AttributeError:
 		return False
 
 	if renameat2(AT_FDCWD, os.fsencode(path_a), AT_FDCWD, os.fsencode(path_b), RENAME_EXCHANGE) == 0:
@@ -284,22 +347,36 @@ class TransferSlot:
 			self.retry_after = None
 
 	@property
-	def redis_key(self) -> str:
-		return f"{config.redis_key('slot')}:{self.depot_id}:{self.slot_type}:{self.host_id}:{self.slot_id}"
+	def redis_member(self) -> str:
+		return f"{self.host_id}:{self.slot_id}"
 
 	@classmethod
-	def from_redis_key(cls, key: str) -> TransferSlot | None:
-		key_values = key.split(":")
+	def from_redis_member(cls, depot_id: str, slot_type: str, member: str) -> TransferSlot | None:
 		try:
-			slot_id = key_values[-1]
-			host_id = key_values[-2]
-			slot_type = key_values[-3]
-			depot_id = key_values[-4]
-		except IndexError as err:
-			logger.error("Cloud not parse redis key %s", key)
-			logger.debug(err)
+			host_id, slot_id = member.rsplit(":", 1)
+			return cls(depot_id=depot_id, host_id=host_id, slot_id=slot_id, slot_type=TransferSlotType(slot_type))
+		except ValueError as err:
+			logger.error("Could not parse transfer slot %r of depot %r: %s", member, depot_id, err)
 			return None
-		return cls(depot_id=depot_id, host_id=host_id, slot_id=slot_id, slot_type=TransferSlotType(slot_type))
+
+
+def transfer_slot_redis_key(depot_id: str, slot_type: str) -> str:
+	return f"{config.redis_key('slot')}:{depot_id}:{slot_type}"
+
+
+def count_transfer_slots(redis: Redis, depot_id: str) -> int:
+	"""Number of valid transfer slots of the depot (all slot types)."""
+	keys = [transfer_slot_redis_key(depot_id, slot_type) for slot_type in TransferSlotType]
+	return int(eval_script(redis, TRANSFER_SLOT_COUNT_SCRIPT, keys))
+
+
+_max_transfer_slots_cache: dict[tuple[str, str], tuple[float, int]] = {}
+_max_transfer_slots_cache_lock = threading.Lock()
+
+
+def clear_max_transfer_slots_cache() -> None:
+	with _max_transfer_slots_cache_lock:
+		_max_transfer_slots_cache.clear()
 
 
 class RPCDepotserverMixin(Protocol):
@@ -475,6 +552,28 @@ class RPCDepotserverMixin(Protocol):
 					)
 		return result
 
+	def _get_max_transfer_slots_cached(self: BackendProtocol, slot_type: TransferSlotType, depot: str) -> int:
+		"""
+		Maximum number of transfer slots of the depot.
+		The value is cached per process for TRANSFER_SLOT_MAX_CACHE_TTL seconds to keep database queries out of the acquire path.
+		Invalid depots are not cached (get_max_transfer_slots raises).
+		"""
+		cache_key = (str(slot_type), depot)
+		cached = _max_transfer_slots_cache.get(cache_key)
+		if cached and cached[0] > time.monotonic():
+			return cached[1]
+
+		with _max_transfer_slots_cache_lock:
+			# Only one thread per process refreshes the value, others wait for it
+			cached = _max_transfer_slots_cache.get(cache_key)
+			if cached and cached[0] > time.monotonic():
+				return cached[1]
+			max_slots = self.get_max_transfer_slots(slot_type, [depot])[depot]
+			if len(_max_transfer_slots_cache) >= 1000:
+				_max_transfer_slots_cache.clear()
+			_max_transfer_slots_cache[cache_key] = (time.monotonic() + TRANSFER_SLOT_MAX_CACHE_TTL, max_slots)
+			return max_slots
+
 	@rpc_method(check_acl=False)
 	def depot_acquireTransferSlot(
 		self: BackendProtocol,
@@ -504,34 +603,25 @@ class RPCDepotserverMixin(Protocol):
 			raise BackendPermissionDeniedError("Access denied")
 
 		slot_type = TransferSlotType(slot_type)
-		try:
-			with redis_lock(f"transfer-slot-{slot_type}", acquire_timeout=10.0, lock_timeout=30.0):
-				redis = redis_client()
-				slot = TransferSlot(depot_id=depot, host_id=host, slot_id=slot_id, slot_type=slot_type, retry_after=None)
-				if slot_id:
-					res = decode_redis_result(redis.get(slot.redis_key))
-					if res:
-						logger.debug("Slot already acquired for depot '%s', host '%s', slot ID '%s', reusing it", depot, host, slot_id)
-						redis.set(slot.redis_key, host, ex=TRANSFER_SLOT_RETENTION_TIME)
-						return slot
+		redis = redis_client()
+		slot = TransferSlot(depot_id=depot, host_id=host, slot_id=slot_id, slot_type=slot_type, retry_after=None)
+		key = transfer_slot_redis_key(str(slot.depot_id), slot_type)
+		retention_ms = TRANSFER_SLOT_RETENTION_TIME * 1000
 
-				max_slots = self.get_max_transfer_slots(slot_type, [depot])[depot]
-				depot_slots = int(
-					redis.eval(
-						"return #redis.call('SCAN', 0, 'MATCH', ARGV[1], 'COUNT', 1000000)[2]",
-						0,
-						f"{config.redis_key('slot')}:{depot}:{slot_type}:*",
-					)
-				)
-				logger.info("Maximum available slots for depot '%s': %d, currently used slots: %d", depot, max_slots, depot_slots)
-				if depot_slots < max_slots:
-					# Slot available, acquiring it
-					redis.set(slot.redis_key, host, ex=TRANSFER_SLOT_RETENTION_TIME)
-					return slot
-		except TimeoutError as err:
-			logger.info(err)
+		max_slots = -1
+		if not slot_id:
+			max_slots = self._get_max_transfer_slots_cached(slot_type, depot)
+		# One atomic script call: renew an already acquired slot or take a free one.
+		result = int(eval_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
+		if result < 0:
+			# Slot ID is not known (anymore), a new slot is needed
+			max_slots = self._get_max_transfer_slots_cached(slot_type, depot)
+			result = int(eval_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
+		if result == 1:
+			return slot
+		logger.info("No transfer slot available for depot '%s' (maximum: %d)", depot, max_slots)
 
-		# No slot available or lock timeout, returning a retry_after value
+		# No slot available, returning a retry_after value
 		retry_after = random.randint(TRANSFER_SLOT_RETENTION_TIME, TRANSFER_SLOT_RETENTION_TIME * 2)
 		return TransferSlot(retry_after=retry_after)
 
@@ -564,8 +654,8 @@ class RPCDepotserverMixin(Protocol):
 			raise BackendPermissionDeniedError("Access denied")
 
 		slot_type = TransferSlotType(slot_type)
-		with redis_lock(f"transfer-slot-{slot_type}", acquire_timeout=30.0, lock_timeout=60.0):
-			redis_client().unlink(TransferSlot(depot_id=depot, host_id=host, slot_id=slot_id, slot_type=slot_type).redis_key)
+		slot = TransferSlot(depot_id=depot, host_id=host, slot_id=slot_id, slot_type=slot_type)
+		redis_client().zrem(transfer_slot_redis_key(str(slot.depot_id), slot_type), slot.redis_member)
 
 	@rpc_method
 	def depot_listTransferSlot(self: BackendProtocol, depot: str) -> list[TransferSlot]:
@@ -579,13 +669,16 @@ class RPCDepotserverMixin(Protocol):
 		    list[TransferSlot]
 		"""
 
+		slot_types = list(TransferSlotType)
+		members_per_type = eval_script(
+			redis_client(), TRANSFER_SLOT_LIST_SCRIPT, [transfer_slot_redis_key(depot, slot_type) for slot_type in slot_types]
+		)
 		slots = []
-
-		slot_keys = redis_client().scan_iter(f"{config.redis_key('slot')}:{depot}:*", count=1000)
-		for slot_key in slot_keys:
-			slot = TransferSlot.from_redis_key(slot_key.decode())
-			if slot:
-				slots.append(slot)
+		for slot_type, members in zip(slot_types, members_per_type, strict=True):
+			for member in members:
+				slot = TransferSlot.from_redis_member(depot, slot_type, member.decode())
+				if slot:
+					slots.append(slot)
 
 		return slots
 

@@ -61,9 +61,18 @@ def set_contextvars_from_contex(context: Context) -> None:
 
 
 @contextmanager
-def server_timing(timing_name: str) -> Generator[dict[str, float]]:
-	val = contextvar_server_timing.get() or {}
-	val[timing_name] = 0.0
+def server_timing(timing_name: str, accumulate: bool = False) -> Generator[dict[str, float]]:
+	"""
+	Measure the duration (ms) of the block and store it in the Server-Timing values of the request.
+	With `accumulate` the duration is added to the value of earlier blocks instead of replacing it.
+	"""
+	val = contextvar_server_timing.get()
+	if val is None:
+		val = {}
+	if not accumulate:
+		val[timing_name] = 0.0
+	else:
+		val.setdefault(timing_name, 0.0)
 	start = perf_counter()
 	yield val
 	end = perf_counter()

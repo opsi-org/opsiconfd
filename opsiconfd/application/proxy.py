@@ -8,6 +8,7 @@ proxy
 """
 
 from asyncio import gather
+from collections.abc import AsyncGenerator, AsyncIterator
 from ssl import SSLContext
 from urllib.parse import urljoin, urlparse
 
@@ -117,6 +118,15 @@ class ReverseProxy:
 
 		return _request_headers
 
+	@staticmethod
+	async def _stream_response(content: AsyncIterator[bytes], client: ClientSession) -> AsyncGenerator[bytes]:
+		try:
+			async for chunk in content:
+				yield chunk
+		finally:
+			# The background task is not executed if the response is cancelled (e.g. the client disconnects)
+			await client.close()
+
 	async def handle_request(self, request: Request) -> Response:
 		path = self._get_path(request.url.path)
 		if not path:
@@ -124,14 +134,13 @@ class ReverseProxy:
 		if request.url.query:
 			path = f"{path}?{request.url.query}"
 		client = ClientSession(self.base_url, auto_decompress=False)
-
-		request_headers = self._request_headers(request.headers, request.scope["client"][0])
-		if proxy_logger.isEnabledFor(TRACE):
-			proxy_logger.trace(">>> %s %s", request.method, path)
-			for header, value in request_headers.items():
-				proxy_logger.trace(">>> %s: %s", header, value)
-
 		try:
+			request_headers = self._request_headers(request.headers, request.scope["client"][0])
+			if proxy_logger.isEnabledFor(TRACE):
+				proxy_logger.trace(">>> %s %s", request.method, path)
+				for header, value in request_headers.items():
+					proxy_logger.trace(">>> %s: %s", header, value)
+
 			resp = await client._request(
 				method=request.method,
 				headers=request_headers,
@@ -144,6 +153,10 @@ class ReverseProxy:
 			proxy_logger.error(err)
 			await client.close()
 			return Response(status_code=status.HTTP_502_BAD_GATEWAY, content=str(err))
+		except BaseException:
+			# Any other error (timeout, cancelled request, ...) must not leave the client session unclosed
+			await client.close()
+			raise
 
 		proxy_logger.debug("Got response: %s", resp)
 
@@ -159,7 +172,7 @@ class ReverseProxy:
 		streaming_response = StreamingResponse(
 			status_code=resp.status,
 			headers=response_headers,
-			content=resp.content.iter_any(),
+			content=self._stream_response(resp.content.iter_any(), client),
 			background=BackgroundTask(client.close),
 		)
 

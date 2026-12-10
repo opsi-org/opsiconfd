@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from hmac import compare_digest
-from ipaddress import ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from socket import getaddrinfo
 from typing import Any, Literal
 
@@ -63,8 +63,8 @@ from opsiconfd.auth.user import create_user_roles
 from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.config import config, opsi_config
 from opsiconfd.logging import get_logger
-from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
-from opsiconfd.utils import asyncio_create_task, timed_lru_cache
+from opsiconfd.redis import async_eval_script, async_redis_client, ip_address_to_redis_key
+from opsiconfd.utils import asyncio_create_task
 from opsiconfd.utils.cryptography import create_token_hash
 from opsiconfd.utils.modules import module_available
 
@@ -481,7 +481,8 @@ class SessionMiddleware:
 		with server_timing("session_handling") as timing:
 			session = scope["session"] = None
 			path = scope["path"]
-			logger.trace("SessionMiddleware %s", scope)
+			# The scope contains headers (authorization, cookies) with secrets
+			logger.confidential("SessionMiddleware %s", scope)
 
 			await check_network(client_addr)
 
@@ -844,6 +845,57 @@ class SessionManager:
 		return session
 
 
+# KEYS[1] = set of the session ids of an address, ARGV[1] = session key prefix, ARGV[2] = current unix timestamp
+# Removes the ids of expired or missing sessions from the set and returns the number of valid sessions.
+COUNT_ADDRESS_SESSIONS_LUA_SCRIPT = """
+local now = tonumber(ARGV[2])
+local valid = 0
+local expired = {}
+for _, sid in ipairs(redis.call("SMEMBERS", KEYS[1])) do
+	local vals = redis.pcall("HMGET", ARGV[1] .. ":" .. sid, "max_age", "last_used")
+	local max_age = type(vals) == "table" and tonumber(vals[1]) or nil
+	local last_used = type(vals) == "table" and tonumber(vals[2]) or nil
+	if max_age and last_used and (max_age - (now - last_used)) >= 1 then
+		valid = valid + 1
+	else
+		expired[#expired + 1] = sid
+	end
+end
+for i = 1, #expired, 1000 do
+	redis.call("SREM", KEYS[1], unpack(expired, i, math.min(i + 999, #expired)))
+end
+return valid
+"""
+
+
+# KEYS[1] = session, KEYS[2] = set of the session ids of the address
+# ARGV[1] = expiration of the session in seconds, ARGV[2] = number of partial attributes (-1: write all attributes),
+# ARGV[3] = 1 if the session is stored the first time, ARGV[4] = session id,
+# followed by the attribute / value pairs of the partial attributes and the attribute / value pairs of all attributes.
+STORE_SESSION_LUA_SCRIPT = """
+local num_partial = tonumber(ARGV[2])
+local first = 5
+local last = #ARGV
+if num_partial >= 0 and redis.call("EXISTS", KEYS[1]) == 1 then
+	if num_partial == 0 then
+		return 0
+	end
+	last = 4 + 2 * num_partial
+elseif num_partial >= 0 then
+	first = 5 + 2 * num_partial
+else
+	first = 5
+end
+redis.call("HSET", KEYS[1], unpack(ARGV, first, last))
+redis.call("EXPIRE", KEYS[1], ARGV[1])
+if ARGV[3] == "1" then
+	redis.call("SADD", KEYS[2], ARGV[4])
+	redis.call("EXPIRE", KEYS[2], 604800)
+end
+return 1
+"""
+
+
 class OPSISession:
 	_serialization_attributes = (
 		"version",
@@ -1198,11 +1250,7 @@ class OPSISession:
 		self._reset_auth_data()
 
 		max_session_per_ip = config.max_session_per_ip
-		if config.max_sessions_excludes and await run_in_threadpool(
-			_ip_address_in_networks_or_domains,
-			self.client_addr,
-			config.max_sessions_excludes if isinstance(config.max_sessions_excludes, tuple) else tuple(config.max_sessions_excludes),
-		):
+		if config.max_sessions_excludes and await _ip_address_in_networks_or_domains(self.client_addr, config.max_sessions_excludes):
 			logger.debug("Disable max_session_per_ip for address: %s", self.client_addr)
 			max_session_per_ip = 0
 		elif self.client_addr in depot_addresses:
@@ -1217,25 +1265,11 @@ class OPSISession:
 		session_count = 0
 		try:
 			redis = await async_redis_client()
-			now = unix_timestamp()
 			ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
-			sids_to_remove = set()
-			for sid_b in await redis.smembers(ip_key):
-				sid = sid_b.decode("utf-8")
-				validity = 0
-				try:
-					vals = await redis.hmget(f"{config.redis_key('session')}:{sid}", (b"max_age", b"last_used"))
-					if vals and vals[0] and vals[1]:
-						validity = int(int(vals[0]) - (now - int(vals[1])))
-				except Exception as err:
-					logger.debug(err)
-				if validity > 0:
-					session_count += 1
-				else:
-					sids_to_remove.add(sid)
-
-			if sids_to_remove:
-				await redis.srem(ip_key, *sids_to_remove)
+			# One round trip: count the valid sessions of the address and remove the expired ones
+			session_count = int(
+				await async_eval_script(redis, COUNT_ADDRESS_SESSIONS_LUA_SCRIPT, [ip_key], config.redis_key("session"), unix_timestamp())
+			)
 
 			if max_session_per_ip > 0 and session_count + 1 > max_session_per_ip:
 				error = (
@@ -1382,7 +1416,16 @@ class OPSISession:
 		redis = await async_redis_client()
 		data = {}
 		try:
-			data = self.deserialize(await redis.hgetall(self.redis_key))
+			data = await redis.hgetall(self.redis_key)
+		except Exception as err:
+			logger.warning("Failed to load session: %s (%s / %s)", err, self.client_addr, self.user_agent)
+		return self.load_from_data(data)
+
+	def load_from_data(self, raw_data: dict[bytes, bytes]) -> bool:
+		"""Set the attributes from the redis hash of the session."""
+		data = {}
+		try:
+			data = self.deserialize(raw_data)  # ty: ignore[invalid-argument-type]
 		except Exception as err:
 			logger.warning("Failed to load session: %s (%s / %s)", err, self.client_addr, self.user_agent)
 
@@ -1414,17 +1457,21 @@ class OPSISession:
 		self.version = str(uuid.uuid4())
 		self.last_stored = int(unix_timestamp())
 
-		data = self.serialize(list(self._modifications) if modifications_only and await redis.exists(self.redis_key) else None)
-		if data:
-			logger.debug("Store session in redis (version %s)", self.version)
-			async with redis.pipeline() as pipe:
-				pipe.hset(self.redis_key, mapping=data)  # ty: ignore
-				pipe.expire(self.redis_key, self._redis_expiration_seconds)
-				if first_store:
-					ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
-					pipe.sadd(ip_key, self.session_id)
-					pipe.expire(ip_key, 604800)  # One week
-				await pipe.execute()
+		# With modifications_only only the modified attributes are written if the session still exists in redis
+		# (decided in the script), otherwise (e.g. expired in the meantime) all attributes are written.
+		partial_data = self.serialize(list(self._modifications)) if modifications_only else {}
+		data = self.serialize()
+		ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
+		args: list[Any] = [
+			self._redis_expiration_seconds,
+			len(partial_data) if modifications_only else -1,
+			int(first_store),
+			self.session_id,
+		]
+		for attribute, value in (*partial_data.items(), *data.items()):
+			args.extend((attribute, value))
+		logger.debug("Store session in redis (version %s)", self.version)
+		await async_eval_script(redis, STORE_SESSION_LUA_SCRIPT, [self.redis_key, ip_key], *args)
 
 		self._modifications = {}
 
@@ -1950,31 +1997,71 @@ async def _authenticate(*, scope: Scope, username: str, password: str, password_
 	await post_authenticate(scope)
 
 
-# The cache will invalidate after 15 minutes (900 seconds)
-@timed_lru_cache(timeout=900, maxsize=128)
-def _ip_address_in_networks_or_domains(address: str, networks_or_domains: tuple[str]) -> bool:
+# Resolved domain names are cached for 15 minutes (900 seconds)
+DOMAIN_CACHE_TIMEOUT = 900
+_domain_networks_cache: dict[str, tuple[float, tuple[IPv4Network | IPv6Network, ...]]] = {}
+
+
+@lru_cache(maxsize=32)
+def _split_networks_and_domains(
+	networks_or_domains: tuple[str, ...],
+) -> tuple[tuple[IPv4Network | IPv6Network, ...], tuple[str, ...]]:
+	networks: list[IPv4Network | IPv6Network] = []
+	domains: list[str] = []
 	for network_or_domain in networks_or_domains:
 		try:
-			networks = {ip_network(network_or_domain)}
+			networks.append(ip_network(network_or_domain))
 		except ValueError:
-			try:
-				networks = {ip_network(x[4][0]) for x in getaddrinfo(network_or_domain, None)}
-			except Exception as err:
-				logger.warning("Failed to resolve domain name '%s': %s", network_or_domain, err)
-				continue
+			domains.append(network_or_domain)
+	return tuple(networks), tuple(domains)
 
-		if any(ip_address_in_network(address, network) for network in networks):
-			return True
 
-	return False
+def reset_networks_cache() -> None:
+	_split_networks_and_domains.cache_clear()
+	_domain_networks_cache.clear()
+
+
+def _get_cached_domain_networks(domain: str) -> tuple[IPv4Network | IPv6Network, ...] | None:
+	cached = _domain_networks_cache.get(domain)
+	if cached and cached[0] > time.monotonic():
+		return cached[1]
+	return None
+
+
+def _resolve_domains(domains: Iterable[str]) -> None:
+	"""Blocking DNS lookups, must not run in the event loop."""
+	for domain in domains:
+		try:
+			networks = tuple({ip_network(x[4][0]) for x in getaddrinfo(domain, None)})
+		except Exception as err:
+			logger.warning("Failed to resolve domain name '%s': %s", domain, err)
+			networks = ()
+		_domain_networks_cache[domain] = (time.monotonic() + DOMAIN_CACHE_TIMEOUT, networks)
+
+
+async def _ip_address_in_networks_or_domains(address: str, networks_or_domains: Iterable[str]) -> bool:
+	"""
+	Check if the address is part of one of the networks or one of the networks the domain names resolve to.
+
+	Comparing the address with networks is cheap and runs directly in the event loop.
+	Only the DNS lookup of a domain name which is not cached (or expired) runs in the thread pool.
+	"""
+	networks, domains = _split_networks_and_domains(tuple(networks_or_domains))
+	if any(ip_address_in_network(address, network) for network in networks):
+		return True
+	if not domains:
+		return False
+
+	missing_domains = [domain for domain in domains if _get_cached_domain_networks(domain) is None]
+	if missing_domains:
+		await run_in_threadpool(_resolve_domains, missing_domains)
+	return any(ip_address_in_network(address, network) for domain in domains for network in _get_cached_domain_networks(domain) or ())
 
 
 async def check_network(client_addr: str) -> None:
 	if not config.networks:
 		return
-	if await run_in_threadpool(
-		_ip_address_in_networks_or_domains, client_addr, config.networks if isinstance(config.networks, tuple) else tuple(config.networks)
-	):
+	if await _ip_address_in_networks_or_domains(client_addr, config.networks):
 		return
 	raise ConnectionRefusedError(f"Host '{client_addr}' is not allowed to connect")
 
@@ -1982,11 +2069,7 @@ async def check_network(client_addr: str) -> None:
 async def check_admin_network(username: str, client_addr: str) -> None:
 	if not config.admin_networks:
 		return
-	if await run_in_threadpool(
-		_ip_address_in_networks_or_domains,
-		client_addr,
-		config.admin_networks if isinstance(config.admin_networks, tuple) else tuple(config.admin_networks),
-	):
+	if await _ip_address_in_networks_or_domains(client_addr, config.admin_networks):
 		return
 	raise ConnectionRefusedError(f"Admin user '{username}' is not allowed to connect from '{client_addr}'")
 
@@ -2008,19 +2091,27 @@ async def check_blocked(ip_address: str) -> None:
 	logger.info("Checking if client '%s' is blocked", ip_address)
 	redis = await async_redis_client()
 	ip_key = ip_address_to_redis_key(ip_address)
-	is_blocked = bool(await redis.get(f"{config.redis_key('stats')}:client:blocked:{ip_key}"))
-	if is_blocked:
-		logger.info("Client '%s' is blocked", ip_address)
-		raise ConnectionRefusedError(f"Client '{ip_address}' is blocked")
-
 	now = int(unix_timestamp(millis=True))
 	cmd = (
 		f"ts.range {config.redis_key('stats')}:client:failed_auth:{ip_key} "
 		f"{(now - (config.auth_failures_interval * 1000))} {now} aggregation count {(config.auth_failures_interval * 1000)}"
 	)
 	logger.debug(cmd)
+	# One round trip for the blocked state and the number of failed authentications
+	async with redis.pipeline(transaction=False) as pipe:
+		pipe.get(f"{config.redis_key('stats')}:client:blocked:{ip_key}")
+		pipe.execute_command(cmd)
+		blocked, data = await pipe.execute(raise_on_error=False)
+	if isinstance(blocked, Exception):
+		raise blocked
+	is_blocked = bool(blocked)
+	if is_blocked:
+		logger.info("Client '%s' is blocked", ip_address)
+		raise ConnectionRefusedError(f"Client '{ip_address}' is blocked")
+
 	try:
-		data = await redis.execute_command(cmd)
+		if isinstance(data, Exception):
+			raise data
 		num_failed_auth = int(data[-1][1])
 		logger.debug("num_failed_auth: %s", num_failed_auth)
 	except RedisResponseError as err:

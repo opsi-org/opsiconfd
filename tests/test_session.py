@@ -12,9 +12,10 @@ import uuid
 from asyncio import sleep
 from collections.abc import Generator
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from opsi.crypt.hash import hash_password
 from opsi.opsi.service.model.object import (
 	AuditLog,
@@ -32,18 +33,28 @@ from opsiconfd import session as session_module
 from opsiconfd.application import app
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.auth.shares import resolve_share_path
-from opsiconfd.redis import async_redis_client
-from opsiconfd.session import AccessRole, OPSISession, SessionManager, SessionMiddleware, add_public_paths, get_required_access_role
+from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
+from opsiconfd.session import (
+	AccessRole,
+	OPSISession,
+	SessionManager,
+	SessionMiddleware,
+	add_public_paths,
+	check_blocked,
+	get_required_access_role,
+)
 from opsiconfd.utils import asyncio_create_task
 
 from .utils import (  # noqa: F401
 	ADMIN_PASS,
 	ADMIN_USER,
+	Config,
 	OpsiconfdTestClient,
 	UnprotectedBackend,
 	backend,
 	clean_mysql,
 	clean_redis,
+	config,
 	get_config,
 	get_opsi_config,
 	test_client,
@@ -557,3 +568,150 @@ def test_server_overload(
 		time.sleep(5)
 		response = client.get("/session/authenticated")
 		assert response.status_code == 200
+
+
+async def test_ip_address_in_networks_stays_in_event_loop() -> None:
+	session_module.reset_networks_cache()
+	networks = ("10.0.0.0/8", "192.168.1.5", "2001:db8::/32")
+	# Networks are checked without a thread pool hop and without DNS lookup
+	with (
+		patch("opsiconfd.session.run_in_threadpool", AsyncMock(side_effect=AssertionError("thread pool used"))),
+		patch("opsiconfd.session.getaddrinfo", side_effect=AssertionError("DNS lookup")),
+	):
+		assert await session_module._ip_address_in_networks_or_domains("10.1.2.3", networks)
+		assert await session_module._ip_address_in_networks_or_domains("192.168.1.5", networks)
+		assert await session_module._ip_address_in_networks_or_domains("2001:db8::1", networks)
+		assert await session_module._ip_address_in_networks_or_domains("::ffff:10.1.2.3", networks)
+		assert not await session_module._ip_address_in_networks_or_domains("192.168.1.6", networks)
+		assert not await session_module._ip_address_in_networks_or_domains("11.0.0.1", networks)
+
+
+async def test_ip_address_in_domains_cached() -> None:
+	session_module.reset_networks_cache()
+	lookups: list[str] = []
+
+	def getaddrinfo(host: str, port: int | None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+		lookups.append(host)
+		if host == "resolves.example.corp":
+			return [(2, 1, 6, "", ("1.2.3.4", 0))]
+		raise OSError("Name or service not known")
+
+	domains = ("fails.example.corp", "resolves.example.corp")
+	with patch("opsiconfd.session.getaddrinfo", getaddrinfo):
+		for _ in range(3):
+			assert await session_module._ip_address_in_networks_or_domains("1.2.3.4", domains)
+			assert not await session_module._ip_address_in_networks_or_domains("1.2.3.5", domains)
+		# Every domain is resolved once, including the failed one
+		assert sorted(lookups) == sorted(domains)
+
+		# A matching network is found without any DNS lookup
+		lookups.clear()
+		assert await session_module._ip_address_in_networks_or_domains("10.0.0.1", ("10.0.0.0/8", "other.example.corp"))
+		assert not lookups
+
+		session_module.reset_networks_cache()
+		assert await session_module._ip_address_in_networks_or_domains("1.2.3.4", domains)
+		assert sorted(lookups) == sorted(domains)
+
+
+async def test_init_new_session_counts_valid_sessions_of_address(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	client_addr = "10.9.8.7"
+	ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(client_addr)}"
+	now = int(unix_timestamp())
+	sessions = {
+		"valid1": {"max_age": 3600, "last_used": now - 10},
+		"valid2": {"max_age": 60, "last_used": now - 30},
+		"expired": {"max_age": 60, "last_used": now - 120},
+		"just-expired": {"max_age": 60, "last_used": now - 60},
+		"invalid-values": {"max_age": "abc", "last_used": now},
+		"no-last-used": {"max_age": 3600},
+	}
+	try:
+		for session_id, data in sessions.items():
+			await redis.hset(f"{config.redis_key('session')}:{session_id}", mapping=data)  # ty: ignore[invalid-argument-type]
+		await redis.sadd(ip_key, *sessions, "missing")
+
+		# Two valid sessions, the limit is reached
+		with get_config({"max_session_per_ip": 2, "max_sessions_excludes": []}):
+			with pytest.raises(HTTPException) as exc_info:
+				await OPSISession(client_addr=client_addr).init_new_session()
+		assert exc_info.value.status_code == 403
+		# Expired and invalid sessions were removed from the set
+		assert {sid.decode() for sid in await redis.smembers(ip_key)} == {"valid1", "valid2"}
+
+		with get_config({"max_session_per_ip": 3, "max_sessions_excludes": []}):
+			session = OPSISession(client_addr=client_addr)
+			await session.init_new_session()
+			assert session.session_id
+		# Limit disabled
+		with get_config({"max_session_per_ip": 0, "max_sessions_excludes": []}):
+			await OPSISession(client_addr=client_addr).init_new_session()
+	finally:
+		await redis.unlink(ip_key, *[f"{config.redis_key('session')}:{session_id}" for session_id in sessions])
+
+
+async def test_session_store_modifications_only_writes_modified_attributes(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	client_addr = "172.10.11.13"
+	session = OPSISession(client_addr=client_addr)
+	session.username = "test"
+	await session.init()
+	ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(client_addr)}"
+	try:
+		await session.store()
+		# First store: session id is registered for the address
+		assert await redis.sismember(ip_key, str(session.session_id))
+		assert 0 < await redis.ttl(session.redis_key) <= 3600
+		assert 0 < await redis.ttl(ip_key) <= 604800
+
+		# Attributes which are not modified are not written
+		await redis.hset(session.redis_key, "username", b"changed-in-redis")
+		await sleep(1)
+		await session.update_last_used()
+		assert list(session.modifications) == ["last_used"]
+		await redis.expire(session.redis_key, 100)
+		await session.store(modifications_only=True)
+		data = await redis.hgetall(session.redis_key)
+		assert data[b"username"] == b"changed-in-redis"
+		assert int(data[b"last_used"]) == session.last_used
+		assert data[b"version"] == str(session.version).encode()
+		assert await redis.ttl(session.redis_key) > 100
+		assert not session.modifications
+
+		# Nothing to store
+		await session.store(modifications_only=True)
+		assert (await redis.hgetall(session.redis_key)) == data
+	finally:
+		await redis.unlink(ip_key, session.redis_key)
+
+
+async def test_check_blocked(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	address = "10.20.30.40"
+	ip_key = ip_address_to_redis_key(address)
+	blocked_key = f"{config.redis_key('stats')}:client:blocked:{ip_key}"
+	failed_key = f"{config.redis_key('stats')}:client:failed_auth:{ip_key}"
+	with get_config({"max_auth_failures": 3, "auth_failures_interval": 120, "client_block_time": 60}):
+		try:
+			# No statistics
+			await check_blocked(address)
+			assert not await redis.exists(blocked_key)
+
+			# Failed authentications below the limit
+			now = int(unix_timestamp(millis=True))
+			for num in range(2):
+				await redis.execute_command(f"TS.ADD {failed_key} {now - 1000 * (num + 1)} 1")
+			await check_blocked(address)
+			assert not await redis.exists(blocked_key)
+
+			# Limit reached: client gets blocked
+			await redis.execute_command(f"TS.ADD {failed_key} {now - 100} 1")
+			await check_blocked(address)
+			assert 0 < await redis.ttl(blocked_key) <= 60
+
+			# Blocked
+			with pytest.raises(ConnectionRefusedError, match="is blocked"):
+				await check_blocked(address)
+		finally:
+			await redis.unlink(blocked_key, failed_key)

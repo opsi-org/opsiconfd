@@ -41,14 +41,21 @@ from opsiconfd.application.memoryprofiler import memory_profiler_router
 from opsiconfd.application.metrics import create_grafana_datasource
 from opsiconfd.backend import get_protected_backend, get_unprotected_backend
 from opsiconfd.backend.mysql import OrderBy
-from opsiconfd.backend.rpc.depot import TransferSlotType
+from opsiconfd.backend.rpc.depot import TransferSlotType, count_transfer_slots
 from opsiconfd.backend.rpc.obj_host import auto_fill_depotserver_urls
 from opsiconfd.backend.rpc.obj_user import create_auth_token
 from opsiconfd.config import FQDN, VAR_ADDON_DIR, config, jinja_templates, mask_secrets, opsi_config
 from opsiconfd.grafana.grafana import GRAFANA_DASHBOARD_UID, async_grafana_session, create_dashboard_user
 from opsiconfd.logging import logger
 from opsiconfd.messagebus.redis import CHANNEL_INFO_SUFFIX, get_websocket_connected_users
-from opsiconfd.redis import async_redis_client, decode_redis_result, ip_address_from_redis_key, ip_address_to_redis_key, redis_client
+from opsiconfd.redis import (
+	async_hgetall_many,
+	async_redis_client,
+	decode_redis_result,
+	ip_address_from_redis_key,
+	ip_address_to_redis_key,
+	redis_client,
+)
 from opsiconfd.rest import RESTErrorResponse, RESTResponse, rest_api
 from opsiconfd.session import AGENT_GROUP_PLACEHOLDER, OPSISession
 from opsiconfd.ssl import get_ca_certs_info, get_server_cert_info
@@ -202,15 +209,20 @@ async def get_messagebus_channel_info(request: Request) -> RESTResponse:
 	channel_info: dict[str, dict[str, Any]] = {}
 	channel_filter = filter.get("channel")
 	info_filter = {k: v for k, v in filter.items() if k != "channel"}
+	keys = []
 	async for key_b in redis.scan_iter(f"{channel_prefix}*", count=1000):
 		key = str(key_b.decode("utf-8"))
 		if key.endswith(channel_info_suffix):
 			continue
 		if channel_filter and not channel_filter.search(key):
 			continue
-		info_key = f"{key}{channel_info_suffix}"
-		info = await redis.hgetall(info_key)
-		info = {k.decode("utf-8"): v.decode("utf-8") for k, v in info.items()} if info else {}
+		keys.append(key)
+
+	# Channel infos with one round trip per batch of channels
+	for key, raw_info in zip(keys, await async_hgetall_many(redis, [f"{key}{channel_info_suffix}" for key in keys]), strict=True):
+		if isinstance(raw_info, Exception):
+			raise raw_info
+		info = {k.decode("utf-8"): v.decode("utf-8") for k, v in raw_info.items()} if raw_info else {}
 		skip = False
 		for attribute, attr_filter in info_filter.items():
 			value = info.get(attribute)
@@ -333,7 +345,6 @@ async def get_depot_list() -> RESTResponse:
 	backend = get_unprotected_backend()
 	depots = backend.host_getObjects(type="OpsiDepotserver")
 	max_slots = backend.get_max_transfer_slots(TransferSlotType.OPSICLIENTD_PRODUCT_SYNC, [d.id for d in depots])  # ty: ignore[invalid-argument-type]
-	slot_key = config.redis_key("slot")
 	depot_infos = sorted(
 		[
 			{
@@ -343,13 +354,7 @@ async def get_depot_list() -> RESTResponse:
 				"opsiHostKey": depot.opsiHostKey,
 				"isMasterDepot": depot.isMasterDepot,
 				"max_product_sync_transfer_slots": max_slots.get(depot.id, 0),
-				"used_product_sync_transfer_slots": int(
-					redis.eval(
-						"return #redis.call('SCAN', 0, 'MATCH', ARGV[1], 'COUNT', 1000000)[2]",
-						0,
-						f"{slot_key}:{depot.id}:*",
-					)
-				),
+				"used_product_sync_transfer_slots": count_transfer_slots(redis, str(depot.id)),
 			}
 			for depot in depots
 		],
@@ -564,12 +569,14 @@ async def get_audit_log_list(
 async def get_session_list() -> RESTResponse:
 	redis = await async_redis_client()
 	session_list = []
-	async for redis_key in redis.scan_iter(f"{config.redis_key('session')}:*", count=1000):
-		try:
-			session_data = await redis.hgetall(redis_key)
-		except ResponseError as err:
-			logger.warning(err)
+	redis_keys = [key async for key in redis.scan_iter(f"{config.redis_key('session')}:*", count=1000)]
+	# Session data with one round trip per batch of sessions
+	for redis_key, session_data in zip(redis_keys, await async_hgetall_many(redis, redis_keys), strict=True):
+		if isinstance(session_data, ResponseError):
+			logger.warning(session_data)
 			continue
+		if isinstance(session_data, Exception):
+			raise session_data
 
 		if not session_data:
 			continue
@@ -580,7 +587,7 @@ async def get_session_list() -> RESTResponse:
 
 		session_id = redis_key.decode("utf-8").rsplit(":", 1)[-1]
 		session = OPSISession(client_addr=client_addr, session_id=session_id)
-		await session.load()
+		session.load_from_data(session_data)
 		if session.expired:
 			continue
 		session_list.append(

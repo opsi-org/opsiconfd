@@ -7,13 +7,30 @@
 test opsiconfd.backend.rpc.obj_config_state
 """
 
+from collections import defaultdict
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from opsi.opsi.service.model.object import ConfigState, OpsiClient, OpsiDepotserver, UnicodeConfig
+from opsi.opsi.service.model.object import (
+	ConfigState,
+	LocalbootProduct,
+	OpsiClient,
+	OpsiDepotserver,
+	ProductOnDepot,
+	UnicodeConfig,
+)
+from opsi.opsi.service.model.type import (
+	to_bool,
+	to_host_id_list,
+	to_object_id_list,
+	to_product_id_list,
+	to_string_list,
+)
 
+from opsiconfd.backend.mysql import MySQLSession
 from opsiconfd.backend.rpc.main import ProtectedBackend, UnprotectedBackend
 from opsiconfd.config import get_configserver_id
 from tests.utils import (  # noqa: F401
@@ -404,6 +421,310 @@ def test_configState_getClientToDepotserver(backend: UnprotectedBackend) -> None
 	assert len(client_to_depots) == 1
 	assert client_to_depots[0]["depotId"] == server_id
 	assert client_to_depots[0]["clientId"] == client2.id
+
+
+def _legacy_configState_getValues(
+	backend: Any,  # noqa: F811
+	config_ids: list[str] | str | None = None,
+	object_ids: list[str] | str | None = None,
+	with_defaults: bool = True,
+) -> dict[str, dict[str, list[Any]]]:
+	"""Reference implementation (before the number of queries was reduced)."""
+	config_ids = to_string_list(config_ids or [])
+	object_ids = to_object_id_list(object_ids or [])
+
+	res: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+	if with_defaults:
+		all_depot_ids = backend.host_getIdents(returnType="str", type="OpsiDepotserver")
+		client_ids = [object_id for object_id in object_ids if object_id not in all_depot_ids]
+		configserver_id = get_configserver_id()
+		defaults = {c.id: c.defaultValues for c in backend.config_getObjects(id=config_ids)}
+		res = {h: defaults.copy() for h in backend.host_getIdents(returnType="str", id=object_ids)}
+		if not object_ids or client_ids:
+			client_id_to_depot_id = {
+				ctd.objectId: (ctd.values or [None])[0]
+				for ctd in backend._configState_getObjects(objectId=client_ids, configId="clientconfig.depot.id")
+			}
+			depot_values: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+			depot_ids = list(set(client_id_to_depot_id.values()))
+			if configserver_id not in depot_ids:
+				depot_ids.append(configserver_id)
+			if depot_ids:
+				for config_state in backend._configState_getObjects(configId=config_ids, objectId=depot_ids):
+					depot_values[config_state.objectId][config_state.configId] = config_state.values or []
+
+			for host_id in backend.host_getIdents(returnType="str", type="OpsiClient", id=client_ids):
+				depot_id = client_id_to_depot_id.get(host_id) or configserver_id
+				if depot_id and depot_id in depot_values:
+					for cid, value in depot_values[depot_id].items():
+						res[host_id][cid] = value
+
+	for config_state in backend._configState_getObjects(configId=config_ids, objectId=object_ids):
+		res[config_state.objectId][config_state.configId] = config_state.values or []
+
+	return res
+
+
+def _legacy_configState_getClientToDepotserver(
+	backend: Any,  # noqa: F811
+	depotIds: Any = None,
+	clientIds: Any = None,
+	masterOnly: bool = True,
+	productIds: Any = None,
+) -> list[dict[str, Any]]:
+	"""Reference implementation (before the number of queries was reduced)."""
+	depotIds = to_host_id_list(depotIds or [])
+	productIds = to_product_id_list(productIds or [])
+	config_server_id = backend.host_getIdents(type="OpsiConfigserver")[0]
+	depotIds = backend.host_getIdents(type="OpsiDepotserver", id=depotIds)
+	if not depotIds:
+		return []
+	depotIds = set(depotIds)
+	clientIds = to_host_id_list(clientIds or [])
+	clientIds = backend.host_getIdents(type="OpsiClient", id=clientIds)
+	if not clientIds:
+		return []
+
+	used_depot_ids = set()
+	result = []
+	for client_id, configs in _legacy_configState_getValues(backend, config_ids=["clientconfig.depot.id"], object_ids=clientIds).items():
+		try:
+			depotId = configs["clientconfig.depot.id"][0]
+			if not depotId:
+				raise IndexError("Missing value")
+		except KeyError, IndexError:
+			continue
+		clientIds.remove(client_id)
+		if depotId not in depotIds:
+			continue
+		used_depot_ids.add(depotId)
+		result.append({"depotId": depotId, "clientId": client_id, "alternativeDepotIds": []})
+
+	if clientIds and (not depotIds or config_server_id in depotIds):
+		used_depot_ids.add(config_server_id)
+		result += [{"depotId": config_server_id, "clientId": client_id, "alternativeDepotIds": []} for client_id in clientIds]
+
+	if to_bool(masterOnly):
+		return result
+
+	po_depots_by_depot_id_and_product_id: dict[str, dict[str, ProductOnDepot]] = {}
+	for pod in backend.productOnDepot_getObjects(productId=productIds):
+		po_depots_by_depot_id_and_product_id.setdefault(pod.depotId, {})[pod.productId] = pod
+
+	p_hash = {}
+	for depotId, products in po_depots_by_depot_id_and_product_id.items():
+		p_hash[depotId] = "".join(f"|{pid};{products[pid].productVersion};{products[pid].packageVersion}" for pid in sorted(products))
+
+	for used_depot_id in used_depot_ids:
+		p_string = p_hash.get(used_depot_id, "")
+		alternative_depot_ids = [depotId for (depotId, ps) in p_hash.items() if depotId != used_depot_id and p_string == ps]
+		for i, element in enumerate(result):
+			if element["depotId"] == used_depot_id:
+				result[i]["alternativeDepotIds"] = alternative_depot_ids
+	return result
+
+
+@pytest.fixture()
+def depot_assignments(backend: UnprotectedBackend) -> Generator[dict[str, Any]]:  # noqa: F811
+	"""Configserver, depots and clients with different kinds of depot assignments, config defaults and config states."""
+	server_id = backend.host_getIdents(type="OpsiConfigserver")[0]
+	depots = [OpsiDepotserver(id=f"test-c2d-depot-{num}.opsi.test") for num in range(1, 4)]
+	clients = [OpsiClient(id=f"test-c2d-client-{num}.opsi.test") for num in range(1, 8)]
+	backend.host_createObjects([*depots, *clients])
+	backend.config_createObjects(
+		[
+			UnicodeConfig(id="test.c2d.config", defaultValues=["default"], possibleValues=["default", "a", "b", "c"], editable=True),
+			UnicodeConfig(id="test.c2d.other", defaultValues=["other-default"], possibleValues=["other-default", "x"], editable=True),
+		]
+	)
+	depot_config = "clientconfig.depot.id"
+	backend.configState_createObjects(
+		[
+			# Own depot
+			ConfigState(configId=depot_config, objectId=clients[0].id, values=[depots[0].id]),
+			ConfigState(configId=depot_config, objectId=clients[1].id, values=[depots[1].id]),
+			ConfigState(configId=depot_config, objectId=clients[2].id, values=[depots[1].id]),
+			# Configserver as explicit depot
+			ConfigState(configId=depot_config, objectId=clients[3].id, values=[server_id]),
+			# Empty value, falls back to the configserver
+			ConfigState(configId=depot_config, objectId=clients[4].id, values=[]),
+			# client 6 and 7 have no depot assigned
+			# Values of depots and of the configserver are inherited by their clients
+			ConfigState(configId="test.c2d.config", objectId=depots[0].id, values=["a"]),
+			ConfigState(configId="test.c2d.config", objectId=depots[1].id, values=["b"]),
+			ConfigState(configId="test.c2d.config", objectId=server_id, values=["c"]),
+			ConfigState(configId="test.c2d.other", objectId=depots[1].id, values=["x"]),
+			ConfigState(configId="test.c2d.config", objectId=clients[2].id, values=["own"]),
+			ConfigState(configId="test.c2d.other", objectId=clients[6].id, values=[]),
+		]
+	)
+	products = [
+		LocalbootProduct(id="test-c2d-product-1", productVersion="1.0", packageVersion="1"),
+		LocalbootProduct(id="test-c2d-product-2", productVersion="2.0", packageVersion="1"),
+	]
+	backend.product_createObjects(products)
+	pod = [
+		ProductOnDepot(
+			productId=product.id, productType="localboot", productVersion=product.productVersion, packageVersion="1", depotId=depot_id
+		)
+		for depot_id in (depots[0].id, depots[1].id, server_id)
+		for product in products
+	]
+	# depot 3 has a different set of products
+	pod.append(
+		ProductOnDepot(productId=products[0].id, productType="localboot", productVersion="1.0", packageVersion="1", depotId=depots[2].id)
+	)
+	backend.productOnDepot_createObjects(pod)
+	try:
+		yield {"server_id": server_id, "depots": depots, "clients": clients, "products": products}
+	finally:
+		backend.productOnDepot_deleteObjects(pod)
+		backend.product_deleteObjects(products)
+		backend.configState_delete(configId=["test.c2d.config", "test.c2d.other", depot_config], objectId="*")
+		backend.config_delete(id=["test.c2d.config", "test.c2d.other"])
+		backend.host_deleteObjects([*depots, *clients])
+
+
+def _object_id_combinations(data: dict[str, Any]) -> list[list[str]]:
+	depots, clients = data["depots"], data["clients"]
+	return [
+		[],
+		[clients[0].id],
+		[clients[5].id],
+		[clients[2].id, clients[4].id, clients[5].id],
+		[client.id for client in clients],
+		[depots[0].id],
+		[depots[0].id, data["server_id"]],
+		[depots[1].id, clients[1].id, clients[5].id],
+		[clients[0].id, "test-c2d-unknown.opsi.test"],
+		["test-c2d-unknown.opsi.test"],
+	]
+
+
+@pytest.mark.parametrize(
+	"config_ids", [[], ["clientconfig.depot.id"], ["test.c2d.config"], ["test.c2d.*"], ["test.c2d.config", "unknown.config"]]
+)
+@pytest.mark.parametrize("with_defaults", [True, False])
+def test_configState_getValues_same_as_before(
+	backend: UnprotectedBackend,  # noqa: F811
+	depot_assignments: dict[str, Any],
+	config_ids: list[str],
+	with_defaults: bool,
+) -> None:
+	for object_ids in _object_id_combinations(depot_assignments):
+		expected = _legacy_configState_getValues(backend, config_ids=config_ids, object_ids=object_ids, with_defaults=with_defaults)
+		assert backend._configState_getValues(config_ids=config_ids, object_ids=object_ids, with_defaults=with_defaults) == expected  # ty: ignore[invalid-argument-type]
+		assert backend.configState_getValues(config_ids=config_ids, object_ids=object_ids, with_defaults=with_defaults) == expected
+
+
+@pytest.mark.parametrize("master_only", [True, False])
+def test_configState_getClientToDepotserver_same_as_before(
+	backend: UnprotectedBackend,  # noqa: F811
+	depot_assignments: dict[str, Any],
+	master_only: bool,
+) -> None:
+	depots, clients, server_id = depot_assignments["depots"], depot_assignments["clients"], depot_assignments["server_id"]
+	product_ids = [product.id for product in depot_assignments["products"]]
+	unknown = "test-c2d-unknown.opsi.test"
+	depot_id_combinations = [
+		None,
+		[],
+		[server_id],
+		depots[0].id,
+		[depots[0].id, depots[1].id],
+		[depots[0].id, server_id],
+		[unknown],
+		[depots[2].id],
+	]
+	for depot_ids in depot_id_combinations:
+		for client_ids in (
+			None,
+			[],
+			clients[0].id,
+			[clients[5].id],
+			[clients[2].id, clients[4].id, clients[5].id],
+			[client.id for client in clients],
+			[unknown],
+			[clients[0].id, unknown],
+		):
+			for products in (None, product_ids, product_ids[:1]):
+				kwargs = {"depotIds": depot_ids, "clientIds": client_ids, "masterOnly": master_only, "productIds": products}
+				expected = _legacy_configState_getClientToDepotserver(backend, **kwargs)
+				result = backend.configState_getClientToDepotserver(**kwargs)
+				assert result == expected, kwargs
+				assert [entry["clientId"] for entry in result] == [entry["clientId"] for entry in expected]
+
+
+def test_configState_getClientToDepotserver_alternative_depots(
+	backend: UnprotectedBackend,  # noqa: F811
+	depot_assignments: dict[str, Any],
+) -> None:
+	depots, clients, server_id = depot_assignments["depots"], depot_assignments["clients"], depot_assignments["server_id"]
+	result = backend.configState_getClientToDepotserver(clientIds=[clients[0].id, clients[1].id, clients[5].id], masterOnly=False)
+	alternatives = {entry["clientId"]: (entry["depotId"], sorted(entry["alternativeDepotIds"])) for entry in result}
+	# depot 1, depot 2 and the configserver have the same products
+	assert alternatives == {
+		clients[0].id: (depots[0].id, sorted([depots[1].id, server_id])),
+		clients[1].id: (depots[1].id, sorted([depots[0].id, server_id])),
+		clients[5].id: (server_id, sorted([depots[0].id, depots[1].id])),
+	}
+
+
+def test_configState_getClientToDepotserver_as_client(
+	test_client: OpsiconfdTestClient,  # noqa: F811
+	depot_assignments: dict[str, Any],
+	backend: UnprotectedBackend,  # noqa: F811
+) -> None:
+	depots, clients = depot_assignments["depots"], depot_assignments["clients"]
+	server_id = depot_assignments["server_id"]
+	client, other = clients[0], clients[5]
+	backend.host_updateObjects([OpsiClient(id=client.id, opsiHostKey="4587dec5913c501a28560d576768924e")])
+	test_client.auth = (client.id, "4587dec5913c501a28560d576768924e")
+
+	def get_client_to_depotserver(client_ids: list[str]) -> dict[str, Any]:
+		test_client.reset_cookies()
+		return test_client.post(
+			"/rpc", json={"id": 1, "method": "configState_getClientToDepotserver", "params": {"clientIds": client_ids}}
+		).json()
+
+	res = get_client_to_depotserver([client.id])
+	assert res["result"] == [{"depotId": depots[0].id, "clientId": client.id, "alternativeDepotIds": []}]
+	# A client only reads the config states of its own, other clients get the configserver
+	res = get_client_to_depotserver([client.id, other.id])
+	assert res["result"] == [
+		{"depotId": depots[0].id, "clientId": client.id, "alternativeDepotIds": []},
+		{"depotId": server_id, "clientId": other.id, "alternativeDepotIds": []},
+	]
+	res = get_client_to_depotserver([other.id])
+	assert res["error"]["class"] == "ValueError"
+
+
+def test_configState_getValues_number_of_queries(
+	backend: UnprotectedBackend,  # noqa: F811
+	depot_assignments: dict[str, Any],
+) -> None:
+	client = depot_assignments["clients"][0]
+	original_execute = MySQLSession.execute
+	statements: list[str] = []
+
+	def execute(self: MySQLSession, statement: str, params: Any | None = None) -> Any:
+		statements.append(statement)
+		return original_execute(self, statement, params)
+
+	with patch.object(MySQLSession, "execute", execute):
+		assert backend.configState_getClientToDepotserver(clientIds=[client.id])[0]["clientId"] == client.id
+		# before: 10 queries
+		assert len(statements) <= 5
+
+		statements.clear()
+		backend.configState_getValues(config_ids=["test.c2d.config"], object_ids=[client.id])
+		# before: 7 queries
+		assert len(statements) <= 4
+
+		statements.clear()
+		backend.configState_getValues(config_ids=["test.c2d.config"], object_ids=[depot_assignments["depots"][0].id])
+		# before: 5 queries
+		assert len(statements) <= 3
 
 
 def test_configState_getObjects(

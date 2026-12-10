@@ -3,15 +3,26 @@
 # All rights reserved.
 # License: AGPL-3.0-only
 
+import time
 import uuid
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
+from unittest.mock import MagicMock
 
 import pytest
 from opsi.exception import BackendPermissionDeniedError
 from opsi.opsi.service.model.object import OpsiClient, OpsiDepotserver, generate_opsi_host_key
 
-from opsiconfd.backend.rpc.depot import TRANSFER_SLOT_CONFIGS, TRANSFER_SLOT_RETENTION_TIME, TransferSlot, TransferSlotType
+from opsiconfd import contextvar_client_session
+from opsiconfd.backend.rpc.depot import (
+	TRANSFER_SLOT_CONFIGS,
+	TRANSFER_SLOT_RETENTION_TIME,
+	TransferSlot,
+	TransferSlotType,
+	clear_max_transfer_slots_cache,
+	transfer_slot_redis_key,
+)
 from opsiconfd.backend.rpc.main import UnprotectedBackend
 from opsiconfd.config import Config
 from opsiconfd.redis import decode_redis_result, redis_client
@@ -29,6 +40,10 @@ from ..utils import (  # noqa: F401
 TEST_SLOT_ID = "17676023-8426-4094-8ac7-ef4c22ac9803"
 
 
+def get_slot_members(depot_id: str, slot_type: str = "opsiclientd_product_sync") -> list[str]:
+	return sorted(decode_redis_result(redis_client().zrange(transfer_slot_redis_key(depot_id, slot_type), 0, -1)))
+
+
 @pytest.fixture
 def prepare_and_cleanup(backend: UnprotectedBackend) -> Generator[tuple[list[OpsiDepotserver], list[OpsiClient]]]:  # noqa: F811
 	"""
@@ -38,6 +53,7 @@ def prepare_and_cleanup(backend: UnprotectedBackend) -> Generator[tuple[list[Ops
 
 	"""
 	sync_clean_redis()
+	clear_max_transfer_slots_cache()
 
 	backend.configState_delete(configId=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC], objectId="*")
 	backend.config_delete(id=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC])
@@ -55,22 +71,22 @@ def prepare_and_cleanup(backend: UnprotectedBackend) -> Generator[tuple[list[Ops
 	backend.config_delete(id=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC])
 
 	sync_clean_redis()
+	clear_max_transfer_slots_cache()
 
 
-def test_valid_redis_key_with_all_values() -> None:
-	key = f"slot:depot1.uib.test:{TransferSlotType.OPSICLIENTD_PRODUCT_SYNC}:client1.uib.test:{TEST_SLOT_ID}"
-	transfer_slot = TransferSlot.from_redis_key(key)
+def test_valid_redis_member_with_all_values() -> None:
+	member = f"client1.uib.test:{TEST_SLOT_ID}"
+	transfer_slot = TransferSlot.from_redis_member("depot1.uib.test", TransferSlotType.OPSICLIENTD_PRODUCT_SYNC, member)
 	assert transfer_slot
+	assert transfer_slot.redis_member == member
 	assert transfer_slot.depot_id == "depot1.uib.test"
 	assert transfer_slot.host_id == "client1.uib.test"
 	assert isinstance(transfer_slot.slot_id, uuid.UUID)
 	assert transfer_slot.slot_id == uuid.UUID(TEST_SLOT_ID)
 
 
-def test_invalid_redis_key() -> None:
-	key = "invalidrediskey:test"
-	transfer_slot = TransferSlot.from_redis_key(key)
-	assert transfer_slot is None
+def test_invalid_redis_member() -> None:
+	assert TransferSlot.from_redis_member("depot1.uib.test", TransferSlotType.OPSICLIENTD_PRODUCT_SYNC, "invalidmember:test") is None
 
 
 @pytest.mark.parametrize("retry_after", [None, 60])
@@ -128,7 +144,7 @@ def test_acquire_transfer_slot_max(
 				},
 			).json()
 
-			keys = decode_redis_result(redis.keys(f"{config.redis_key('slot')}:{depots[depot_num].id}:opsiclientd_product_sync:*"))
+			keys = get_slot_members(str(depots[depot_num].id))
 
 			if client_num < 3:
 				assert len(keys) == client_num + 1
@@ -232,7 +248,7 @@ def test_acquire_transfer_slot_reacquire(
 		).json()
 
 		slot_id = response["result"].get("slot_id")
-		keys = decode_redis_result(redis.keys(f"{config.redis_key('slot')}:{depots[0].id}:opsiclientd_product_sync:{client.id}:*"))
+		keys = get_slot_members(str(depots[0].id))
 
 		if slot_num < 3:
 			# A client can acquire mutliple transfer slots until the limit is reached
@@ -255,8 +271,7 @@ def test_acquire_transfer_slot_reacquire(
 		).json()
 
 		slot_id = response["result"].get("slot_id")
-		keys = decode_redis_result(redis.keys(f"{config.redis_key('slot')}:{depots[0].id}:opsiclientd_product_sync:{client.id}:*"))
-		keys.sort()
+		keys = get_slot_members(str(depots[0].id))
 
 		# The client should be able to reacquire the same transfer slot successfully
 		assert slot_id == slot_ids[1]
@@ -301,7 +316,7 @@ def test_release_transfer_slot(
 			assert slot_id is not None
 			slot_ids[client.id].append(slot_id)
 
-	keys = decode_redis_result(redis.keys(f"{config.redis_key('slot')}:*"))
+	keys = get_slot_members(str(depots[0].id))
 	assert len(keys) == 6
 
 	released = 0
@@ -322,7 +337,7 @@ def test_release_transfer_slot(
 			assert response["error"] is None
 			released += 1
 
-			keys = decode_redis_result(redis.keys(f"{config.redis_key('slot')}:*"))
+			keys = get_slot_members(str(depots[0].id))
 			assert len(keys) == 6 - released
 			for key in keys:
 				assert slot_id not in key
@@ -347,7 +362,6 @@ def test_release_transfer_slot(
 
 def test_type_distinction(
 	test_client: OpsiconfdTestClient,  # noqa: F811
-	config: Config,  # noqa: F811
 	backend: UnprotectedBackend,  # noqa: F811
 	prepare_and_cleanup: tuple[list[OpsiDepotserver], list[OpsiClient]],
 ) -> None:
@@ -370,10 +384,8 @@ def test_type_distinction(
 		assert result["result"].get("retry_after") is None
 		assert result["result"].get("slot_type") == str(slot_type)
 
-	redis = redis_client()
-	assert len(list(redis.scan_iter(f"{config.redis_key('slot')}:{depots[0].id}:*", count=1000))) == len(TransferSlotType)
 	for slot_type in TransferSlotType:
-		assert len(list(redis.scan_iter(f"{config.redis_key('slot')}:{depots[0].id}:{slot_type}:*", count=1000))) == 1
+		assert len(get_slot_members(str(depots[0].id), slot_type)) == 1
 
 
 def test_transfer_slot_session_error(backend: UnprotectedBackend) -> None:  # noqa: F811
@@ -383,3 +395,130 @@ def test_transfer_slot_session_error(backend: UnprotectedBackend) -> None:  # no
 	with pytest.raises(BackendPermissionDeniedError) as excinfo:
 		backend.depot_releaseTransferSlot(depot="depot1.uib.test", host="client1.uib.test", slot_id=TEST_SLOT_ID)
 		assert "Access denied" in str(excinfo.value)
+
+
+@pytest.fixture
+def client_session() -> Generator[None]:
+	token = contextvar_client_session.set(MagicMock())
+	yield
+	contextvar_client_session.reset(token)
+
+
+def acquire(backend: UnprotectedBackend, depot_id: str, host_id: str, slot_id: str | None = None) -> TransferSlot:  # noqa: F811
+	# Thread pool threads do not inherit the session of the caller
+	contextvar_client_session.set(MagicMock())
+	return backend.depot_acquireTransferSlot(depot=depot_id, host=host_id, slot_id=slot_id)
+
+
+def test_acquire_transfer_slot_concurrent(
+	backend: UnprotectedBackend,  # noqa: F811
+	prepare_and_cleanup: tuple[list[OpsiDepotserver], list[OpsiClient]],
+) -> None:
+	depots, _ = prepare_and_cleanup
+	depot_id = str(depots[0].id)
+	max_slots = 7
+	backend.config_create(id=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC], defaultValues=[max_slots])
+
+	with ThreadPoolExecutor(max_workers=50) as executor:
+		slots = list(executor.map(lambda num: acquire(backend, depot_id, f"concurrent-{num}.uib.test"), range(300)))
+
+	acquired = [slot for slot in slots if slot.retry_after is None]
+	rejected = [slot for slot in slots if slot.retry_after is not None]
+	# The limit is never exceeded and the depot is filled completely
+	assert len(acquired) == max_slots
+	assert len(rejected) == len(slots) - max_slots
+	assert all(TRANSFER_SLOT_RETENTION_TIME <= slot.retry_after <= TRANSFER_SLOT_RETENTION_TIME * 2 for slot in rejected)  # ty: ignore[unsupported-operator]
+	assert len(get_slot_members(depot_id)) == max_slots
+
+	# Renewing acquired slots and acquiring new ones at the same time
+	def renew_or_acquire(num: int) -> TransferSlot:
+		if num % 2 == 0:
+			slot = acquired[num // 2 % max_slots]
+			return acquire(backend, depot_id, str(slot.host_id), str(slot.slot_id))
+		return acquire(backend, depot_id, f"concurrent-new-{num}.uib.test")
+
+	with ThreadPoolExecutor(max_workers=50) as executor:
+		results = list(executor.map(renew_or_acquire, range(300)))
+	assert all(slot.retry_after is None for num, slot in enumerate(results) if num % 2 == 0)
+	assert all(slot.retry_after is not None for num, slot in enumerate(results) if num % 2 == 1)
+	assert len(get_slot_members(depot_id)) == max_slots
+
+	# Releasing and acquiring at the same time
+	def release_or_acquire(num: int) -> TransferSlot | None:
+		contextvar_client_session.set(MagicMock())
+		if num < max_slots:
+			slot = acquired[num]
+			backend.depot_releaseTransferSlot(depot=depot_id, host=str(slot.host_id), slot_id=str(slot.slot_id))
+			return None
+		return acquire(backend, depot_id, f"concurrent-after-release-{num}.uib.test")
+
+	with ThreadPoolExecutor(max_workers=50) as executor:
+		results = list(executor.map(release_or_acquire, range(max_slots + 100)))
+	assert len(get_slot_members(depot_id)) == max_slots
+	assert len([slot for slot in results if slot and slot.retry_after is None]) <= max_slots
+
+
+@pytest.mark.usefixtures("client_session")
+def test_transfer_slot_renew_and_expiry(
+	backend: UnprotectedBackend,  # noqa: F811
+	prepare_and_cleanup: tuple[list[OpsiDepotserver], list[OpsiClient]],
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	depots, clients = prepare_and_cleanup
+	depot_id = str(depots[0].id)
+	backend.config_create(id=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC], defaultValues=[1])
+	monkeypatch.setattr("opsiconfd.backend.rpc.depot.TRANSFER_SLOT_RETENTION_TIME", 1)
+
+	first = backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[0].id))
+	assert first.retry_after is None
+	assert backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[1].id)).retry_after is not None
+
+	# Renewing a slot with its slot_id extends the lifetime, even if the depot is full
+	time.sleep(0.6)
+	renewed = backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[0].id), slot_id=str(first.slot_id))
+	assert renewed.slot_id == first.slot_id
+	time.sleep(0.6)
+	assert backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[1].id)).retry_after is not None
+	assert len(get_slot_members(depot_id)) == 1
+
+	# The slot expires, afterwards the slot is available for others
+	time.sleep(0.6)
+	other = backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[1].id))
+	assert other.retry_after is None
+	assert [slot.slot_id for slot in backend.depot_listTransferSlot(depot=depot_id)] == [other.slot_id]
+	# An expired slot ID gets no slot if the depot is full
+	assert backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[0].id), slot_id=str(first.slot_id)).retry_after is not None
+
+
+@pytest.mark.usefixtures("client_session")
+def test_max_transfer_slots_cached(
+	backend: UnprotectedBackend,  # noqa: F811
+	prepare_and_cleanup: tuple[list[OpsiDepotserver], list[OpsiClient]],
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	depots, clients = prepare_and_cleanup
+	depot_id = str(depots[0].id)
+	backend.config_create(id=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC], defaultValues=[3])
+
+	get_max_transfer_slots = MagicMock(wraps=backend.get_max_transfer_slots)
+	monkeypatch.setattr(backend, "get_max_transfer_slots", get_max_transfer_slots)
+
+	slots = [backend.depot_acquireTransferSlot(depot=depot_id, host=str(client.id)) for client in clients[:4]]
+	assert [slot.retry_after is None for slot in slots] == [True, True, True, False]
+	assert get_max_transfer_slots.call_count == 1
+
+	# Renewing needs no maximum
+	backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[0].id), slot_id=str(slots[0].slot_id))
+	assert get_max_transfer_slots.call_count == 1
+
+	# A changed configuration is used after the cache was cleared
+	backend.configState_create(configId=TRANSFER_SLOT_CONFIGS[TransferSlotType.OPSICLIENTD_PRODUCT_SYNC], objectId=depot_id, values=[4])
+	clear_max_transfer_slots_cache()
+	assert backend.depot_acquireTransferSlot(depot=depot_id, host=str(clients[3].id)).retry_after is None
+	assert get_max_transfer_slots.call_count == 2
+
+	# Invalid depots are not cached
+	for _ in range(2):
+		with pytest.raises(ValueError, match="Invalid depot IDs"):
+			backend.depot_acquireTransferSlot(depot="unknown-depot.uib.test", host=str(clients[0].id))
+	assert get_max_transfer_slots.call_count == 4

@@ -18,11 +18,12 @@ from redis import ResponseError
 from starlette.concurrency import run_in_threadpool
 
 from opsiconfd.backend.mysql import MySQLConnection
+from opsiconfd.backend.rpc.depot import TRANSFER_SLOT_COUNT_SCRIPT, TransferSlotType, transfer_slot_redis_key
 from opsiconfd.config import config, get_server_role
 from opsiconfd.logging import get_logger
 from opsiconfd.metrics.metric import AggregationType, DepotMetric, Metric, NodeMetric, SystemMetric, WorkerMetric, ZeroIfMissingType
 from opsiconfd.metrics.registry import MetricsRegistry
-from opsiconfd.redis import async_redis_client
+from opsiconfd.redis import async_eval_script, async_redis_client
 
 if TYPE_CHECKING:
 	from opsiconfd.messagebus.websocket import MessagebusWebsocketStatistics
@@ -307,12 +308,8 @@ class DepotMetricsCollector(MetricsCollector):
 	async def _fetch_values(self) -> None:
 		if "depot:avg_product_data_transfer_slots" in self._metrics:
 			redis = await async_redis_client()
-			slot_key = config.redis_key("slot")
-			used_slots = await redis.eval(
-				"return #redis.call('SCAN', 0, 'MATCH', ARGV[1], 'COUNT', 1000000)[2]",
-				0,
-				f"{slot_key}:{self._depot_id}:*",
-			)
+			keys = [transfer_slot_redis_key(self._depot_id, slot_type) for slot_type in TransferSlotType]
+			used_slots = await async_eval_script(redis, TRANSFER_SLOT_COUNT_SCRIPT, keys)
 			await self.add_value("depot:avg_product_data_transfer_slots", used_slots)
 
 

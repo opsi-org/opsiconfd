@@ -927,7 +927,9 @@ def test_messagebus_connected_clients_agent_ids(config: Config, test_client: Ops
 	redis = redis_client()
 	prefix = f"{config.redis_key('messagebus')}:connections"
 	redis.hincrby(f"{prefix}:agents:agent-user3", "websocket_count", 1)
+	redis.sadd(f"{prefix}:index:agents", "agent-user3")
 	redis.hincrby(f"{prefix}:users:admin-user3", "websocket_count", 1)
+	redis.sadd(f"{prefix}:index:users", "admin-user3")
 
 	res = test_client.get("/admin/messagebus-connected-clients", auth=(ADMIN_USER, ADMIN_PASS))
 	assert res.status_code == 200
@@ -999,3 +1001,37 @@ def test_create_user_invalid_description(
 	)
 	assert res.status_code == http_status
 	assert not backend.user_getObjects(id="description-user2")
+
+
+def test_messagebus_channel_info_filter(config: Config, test_client: OpsiconfdTestClient) -> None:  # noqa: F811
+	redis = redis_client()
+	prefix = f"{config.redis_key('messagebus')}:channels:event:test-channel-info"
+	keys = []
+	try:
+		for num in range(750):
+			key = f"{prefix}-{num}"
+			keys.append(key)
+			redis.xadd(key, {"a": "1"})
+			redis.hset(f"{key}:info", mapping={"owner-id": "owner-a" if num % 3 else "owner-b", "reader-count": num})
+		redis.xadd(f"{prefix}-without-info", {"a": "1"})
+		keys.append(f"{prefix}-without-info")
+
+		res = test_client.post(
+			"/admin/messagebus-channel-info", auth=(ADMIN_USER, ADMIN_PASS), json={"filter": {"channel": "test-channel-info"}}
+		)
+		assert res.status_code == 200
+		channels = res.json()["channels"]["event"]
+		assert len(channels) == 751
+		assert channels["test-channel-info-0"] == {"owner-id": "owner-b", "reader-count": "0"}
+		assert channels["test-channel-info-without-info"] == {}
+
+		res = test_client.post(
+			"/admin/messagebus-channel-info",
+			auth=(ADMIN_USER, ADMIN_PASS),
+			json={"filter": {"channel": "test-channel-info", "owner-id": "owner-b"}},
+		)
+		channels = res.json()["channels"]["event"]
+		assert len(channels) == 250
+		assert all(info["owner-id"] == "owner-b" for info in channels.values())
+	finally:
+		redis.unlink(*keys, *(f"{key}:info" for key in keys))

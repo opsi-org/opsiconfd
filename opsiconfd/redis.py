@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable
@@ -29,6 +30,7 @@ from redis.asyncio import Connection as AsyncConnection
 from redis.asyncio import ConnectionPool as AsyncConnectionPool
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.connection import AbstractConnection
+from redis.exceptions import NoScriptError
 
 from opsiconfd.config import REDIS_CONECTION_TIMEOUT, config
 from opsiconfd.utils import normalize_ip_address
@@ -126,6 +128,48 @@ def ip_address_from_redis_key(key: str) -> str:
 	return key
 
 
+def script_sha(script: str) -> str:
+	return _script_shas.setdefault(script, hashlib.sha1(script.encode("utf-8")).hexdigest())
+
+
+_script_shas: dict[str, str] = {}
+
+
+def eval_script(client: Redis, script: str, keys: Iterable[str | bytes] = (), *args: Any) -> Any:
+	"""Run a lua script with EVALSHA, the script is only sent to redis if it is not cached there."""
+	keys = list(keys)
+	try:
+		return client.evalsha(script_sha(script), len(keys), *keys, *args)
+	except NoScriptError:
+		return client.eval(script, len(keys), *keys, *args)
+
+
+async def async_eval_script(client: AsyncRedis, script: str, keys: Iterable[str | bytes] = (), *args: Any) -> Any:
+	"""Run a lua script with EVALSHA, the script is only sent to redis if it is not cached there."""
+	keys = list(keys)
+	try:
+		return await client.evalsha(script_sha(script), len(keys), *keys, *args)
+	except NoScriptError:
+		return await client.eval(script, len(keys), *keys, *args)
+
+
+async def async_hgetall_many(
+	client: AsyncRedis, keys: Iterable[str | bytes], batch_size: int = 500
+) -> list[dict[bytes, bytes] | Exception]:
+	"""
+	HGETALL of many keys, with one round trip per `batch_size` keys.
+	The result has the order of the keys, an error of a command (e.g. wrong key type) is returned instead of raised.
+	"""
+	keys = list(keys)
+	results: list[dict[bytes, bytes] | Exception] = []
+	for start in range(0, len(keys), batch_size):
+		async with client.pipeline(transaction=False) as pipe:
+			for key in keys[start : start + batch_size]:
+				pipe.hgetall(key)
+			results.extend(await pipe.execute(raise_on_error=False))
+	return results
+
+
 def retry_redis_call(func: Callable) -> Callable:
 	@functools.wraps(func)
 	def wrapper_retry(*args: Any, **kwargs: Any) -> Callable:
@@ -219,9 +263,36 @@ class DumpedKey:
 def dump(redis_key: str, *, excludes: Iterable[str] | None = None) -> Generator[DumpedKey]:
 	excludes = excludes or []
 	client = redis_client()
-	for key in client.scan_iter(f"{redis_key}:*", count=1000):
-		assert isinstance(key, bytes)
-		key = key.decode("utf-8")
+
+	def dump_keys(keys: list[str]) -> Generator[DumpedKey]:
+		# DUMP and PTTL of a batch of keys in one round trip
+		with client.pipeline(transaction=False) as pipe:
+			for key in keys:
+				pipe.dump(key)
+				pipe.pttl(key)
+			results = pipe.execute()
+
+		for num, key in enumerate(keys):
+			value, pttl = results[2 * num], results[2 * num + 1]
+			if value is None:
+				# Key expired or was deleted after scan (e.g. session)
+				continue
+			if not isinstance(value, bytes):
+				raise TypeError(f"Invalid value type '{type(value)}' of key '{key}' (value={value!r})")
+
+			if pttl == -2:
+				# Key expired or was deleted after dump
+				continue
+			expires = None
+			if pttl >= 0:
+				expires = int(unix_timestamp(millis=True)) + pttl
+
+			yield DumpedKey(key, value, expires)
+
+	batch: list[str] = []
+	for key_b in client.scan_iter(f"{redis_key}:*", count=1000):
+		assert isinstance(key_b, bytes)
+		key = key_b.decode("utf-8")
 
 		exclude_key = False
 		for exclude in excludes:
@@ -231,22 +302,12 @@ def dump(redis_key: str, *, excludes: Iterable[str] | None = None) -> Generator[
 		if exclude_key:
 			continue
 
-		value = client.dump(key)
-		if value is None:
-			# Key expired or was deleted after scan (e.g. session)
-			continue
-		if not isinstance(value, bytes):
-			raise TypeError(f"Invalid value type '{type(value)}' of key '{key}' (value={value!r})")
-
-		pttl = client.pttl(key)
-		if pttl == -2:
-			# Key expired or was deleted after dump
-			continue
-		expires = None
-		if pttl >= 0:
-			expires = int(unix_timestamp(millis=True)) + pttl
-
-		yield DumpedKey(key, value, expires)
+		batch.append(key)
+		if len(batch) >= 500:
+			yield from dump_keys(batch)
+			batch = []
+	if batch:
+		yield from dump_keys(batch)
 
 
 def restore(dumped_keys: Iterable[DumpedKey]) -> None:
@@ -411,32 +472,42 @@ async def async_get_redis_info(client: AsyncRedis) -> dict[str, Any]:
 		"misc": {"keys": [], "memory": 0, "entries": 0, "prefixes": []},
 	}
 
-	async for key in client.scan_iter(f"{conf.redis_key()}:*", count=1000):
-		key = key.decode("utf8")
-		matched_key_type = ""
-		for key_type, info in key_info.items():
-			for prefix in info["prefixes"]:  # ty: ignore[not-iterable]
-				if key.startswith(prefix):
-					matched_key_type = key_type
-					break
-		matched_key_type = matched_key_type or "misc"
-		key_info[matched_key_type]["keys"].append(key)  # ty: ignore[missing-union-attribute]
-		try:
-			command = f"MEMORY USAGE {key}"
-			key_info[matched_key_type]["memory"] += (  # ty: ignore[unsupported-operator]
-				await client.execute_command(command)
-			) or 0
-		except ResponseError as err:
-			from opsiconfd.logging import logger
+	async def process_keys(keys: list[str]) -> None:
+		# One round trip for a batch of keys
+		async with client.pipeline(transaction=False) as pipe:
+			for key in keys:
+				pipe.memory_usage(key)
+				pipe.xlen(key)
+			results = await pipe.execute(raise_on_error=False)
 
-			logger.error("Redis command %r failed: %s", command, err, exc_info=True)
-		try:
-			key_info[matched_key_type]["entries"] += (  # ty: ignore[unsupported-operator]
-				await client.execute_command(f"XLEN {key}")
-			) or 0
-		except ResponseError:
-			# Wrong key type
-			pass
+		for num, key in enumerate(keys):
+			matched_key_type = ""
+			for key_type, info in key_info.items():
+				for prefix in info["prefixes"]:  # ty: ignore[not-iterable]
+					if key.startswith(prefix):
+						matched_key_type = key_type
+						break
+			matched_key_type = matched_key_type or "misc"
+			key_info[matched_key_type]["keys"].append(key)  # ty: ignore[missing-union-attribute]
+			memory, entries = results[2 * num], results[2 * num + 1]
+			if isinstance(memory, ResponseError):
+				from opsiconfd.logging import logger
+
+				logger.error("Redis command 'MEMORY USAGE %s' failed: %s", key, memory)
+			else:
+				key_info[matched_key_type]["memory"] += memory or 0  # ty: ignore[unsupported-operator]
+			# A ResponseError means wrong key type
+			if not isinstance(entries, ResponseError):
+				key_info[matched_key_type]["entries"] += entries or 0  # ty: ignore[unsupported-operator]
+
+	batch: list[str] = []
+	async for key_b in client.scan_iter(f"{conf.redis_key()}:*", count=1000):
+		batch.append(key_b.decode("utf8"))
+		if len(batch) >= 500:
+			await process_keys(batch)
+			batch = []
+	if batch:
+		await process_keys(batch)
 
 	def decode_value(key: str, value: Any) -> Any:
 		if isinstance(value, dict):

@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 
 
 from . import (
+	PRODUCT_ON_DEPOT_EVENT_CHANNELS,
 	check_channel_name,
 	get_config_service_channel,
 	get_user_id_for_host,
@@ -269,6 +270,8 @@ class MessagebusWebsocket(WebSocketEndpoint):
 		if session.is_admin:
 			return True
 		if operation == "write" and channel in ("service:messagebus", get_config_service_channel("service:config:jsonrpc")):
+			return True
+		if operation == "read" and channel in PRODUCT_ON_DEPOT_EVENT_CHANNELS and self.scope["session"].user_type == "agent":
 			return True
 
 		logger.warning("Access to channel %s denied for %s", channel, session.username)

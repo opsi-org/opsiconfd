@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.15"
 resolution-markers = [
     "platform_python_implementation != 'PyPy'",
@@ -1238,7 +1238,7 @@ requires-dist = [
     { name = "pysaml2", specifier = ">=7.5.5" },
     { name = "python-magic", specifier = ">=0.4" },
     { name = "python-multipart", specifier = ">=0.0" },
-    { name = "python-opsi", specifier = ">=4.3.37.6" },
+    { name = "python-opsi", specifier = ">=4.3.38.0" },
     { name = "qrcode", specifier = ">=8.0" },
     { name = "redis", specifier = ">=8.1" },
     { name = "rich", specifier = ">=13.0" },
@@ -1790,7 +1790,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.37.6"
+version = "4.3.38.0"
 source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1826,9 +1826,9 @@ dependencies = [
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.6.tar.gz", hash = "sha256:4dcad36290bedaa3c9540d76039133f2f320d67ad110b3c6ef2721103e9e9bb3" }
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.0.tar.gz", hash = "sha256:e836cc6e94e86d78c8af72b09dcba5840cad4552bcb7293407752cc9dd1b7563" }
 wheels = [
-    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.6-py3-none-any.whl", hash = "sha256:3c5ed167ecb13a8b427037036a5573ea1d8cffea48d02d7b3ad368f80ab36a08" },
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.0-py3-none-any.whl", hash = "sha256:ae0b2131255b8d061ec701713c02f3d8696e0916ba78f4a1a85461e5a4cb7b20" },
 ]
 
 [[package]]

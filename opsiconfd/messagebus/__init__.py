@@ -18,6 +18,10 @@ from opsiconfd.config import get_configserver_id
 from opsiconfd.utils import force_nodename
 from opsiconfd.worker import Worker
 
+PRODUCT_ON_DEPOT_EVENT_CHANNELS = frozenset(
+	{"event:productOnDepot_created", "event:productOnDepot_updated", "event:productOnDepot_deleted"}
+)
+
 
 @lru_cache
 def get_messagebus_worker_id() -> str:
@@ -125,6 +129,8 @@ def check_channel_name(channel: str) -> str:
 			raise ValueError(f"Invalid service_worker channel: {channel!r}") from err
 
 	if channel.startswith("event:"):
+		if channel in PRODUCT_ON_DEPOT_EVENT_CHANNELS:
+			return channel
 		parts = channel.split(":")
 		if len(parts) == 2 and parts[-1] in (
 			"test",

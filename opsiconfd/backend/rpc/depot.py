@@ -26,6 +26,7 @@ from pathlib import Path
 from socket import AF_INET, IPPROTO_UDP, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, socket
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from opsi.crypt.hash import FileHashAlgorithm
 from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
 from opsi.exception import (
 	BackendBadValueError,
@@ -690,7 +691,7 @@ class DepotserverPackageManager:
 		@contextmanager
 		def lock_product(
 			product: Product, depot_id: str, force_installation: bool, directories: tuple[DirectoryReplacement, ...]
-		) -> Generator[ProductOnDepot]:
+		) -> Generator[tuple[ProductOnDepot, ProductOnDepot | None]]:
 			"""Lock the product on the depot during the installation and roll it back on error."""
 			product_id = product.getId()
 			logger.debug("Checking for locked product '%s' on depot '%s'", product_id, depot_id)
@@ -722,7 +723,7 @@ class DepotserverPackageManager:
 			self.backend.productOnDepot_createObjects(product_on_depot)
 
 			try:
-				yield product_on_depot
+				yield product_on_depot, previous_product_on_depot
 			except Exception:
 				# The directories are exited before this handler runs, so the result of their restore is known here.
 				if any(directory.restore_failed for directory in directories):
@@ -959,14 +960,6 @@ class DepotserverPackageManager:
 					product_id = product.getId()
 					if not product_id:
 						raise BackendIOError(f"Cannot extract product from {filename}")
-					old_product_version = ""
-					old_package_version = ""
-					try:
-						product_on_depot = self.backend.productOnDepot_getObjects(depotId=self._depot_id, productId=product_id)[0]
-						old_product_version = product_on_depot.getProductVersion()
-						old_package_version = product_on_depot.getPackageVersion()
-					except Exception as err:
-						logger.debug(err)
 
 					logger.info("Creating product in backend")
 					self.backend.product_createObjects(product)
@@ -976,7 +969,10 @@ class DepotserverPackageManager:
 					client_data = DirectoryReplacement(product_path)
 					boot_data = DirectoryReplacement(product_boot_path)
 					with (
-						lock_product(product, self._depot_id, force, (client_data, boot_data)) as product_on_depot,
+						lock_product(product, self._depot_id, force, (client_data, boot_data)) as (
+							product_on_depot,
+							previous_product_on_depot,
+						),
 						client_data,
 						boot_data,
 					):
@@ -985,8 +981,8 @@ class DepotserverPackageManager:
 
 						env = {
 							"DEPOT_ID": self._depot_id,
-							"OLD_PRODUCT_VERSION": old_product_version,
-							"OLD_PACKAGE_VERSION": old_package_version,
+							"OLD_PRODUCT_VERSION": previous_product_on_depot.getProductVersion() if previous_product_on_depot else "",
+							"OLD_PACKAGE_VERSION": previous_product_on_depot.getPackageVersion() if previous_product_on_depot else "",
 							"BOOT_DIR": BOOT_DIR,
 						}
 						with run_package_scripts(opsi_package, tmp_unpack_dir, product_path, env=env):
@@ -997,8 +993,15 @@ class DepotserverPackageManager:
 
 							if (tmp_unpack_dir / "BOOT").is_dir():
 								logger.info("Replacing boot dir '%s'", product_boot_path)
-								product_boot_path.parent.mkdir(parents=True, exist_ok=True)
-								boot_data.replace(tmp_unpack_dir / "BOOT")
+								with TempDir(base_dir=tmp_unpack_dir) as boot_staging:
+									# The shared writer derives the manifest name from the directory name.
+									boot_source = (tmp_unpack_dir / "BOOT").rename(boot_staging / product_id)
+									manifest_path = boot_source / f"{product_id}.files"
+									if manifest_path.is_symlink():
+										raise BackendIOError(f"Boot symlink '{manifest_path.name}' uses the reserved manifest path")
+									create_package_content_file(boot_source, hash_algorithm=FileHashAlgorithm.BLAKE3)
+									product_boot_path.parent.mkdir(parents=True, exist_ok=True)
+									boot_data.replace(boot_source)
 							else:
 								# Boot files are bound to the package version. SERVER_DATA is copied afterwards.
 								logger.info("Package has no BOOT dir, removing boot dir '%s'", product_boot_path)
@@ -1137,6 +1140,9 @@ class DepotserverPackageManager:
 		except Exception as err:
 			logger.error(err, exc_info=True)
 			raise BackendError(f"Failed to install package '{filename}' on depot '{self._depot_id}': {err}") from err
+		self._send_package_lifecycle_event(
+			"productOnDepot_updated" if previous_product_on_depot is not None else "productOnDepot_created", product_on_depot
+		)
 
 	def uninstall_package(self, product_id: str, force: bool = False, delete_files: bool = True) -> None:
 		logger.info("=================================================================================================")
@@ -1228,6 +1234,18 @@ class DepotserverPackageManager:
 		except Exception as err:
 			logger.error(err, exc_info=True)
 			raise BackendError(f"Failed to uninstall product '{product_id}' on depot '{self._depot_id}': {err}") from err
+		self._send_package_lifecycle_event("productOnDepot_deleted", product_on_depot)
+
+	def _send_package_lifecycle_event(self, event: str, product_on_depot: ProductOnDepot) -> None:
+		"""Notify subscribers after the package operation has completed successfully."""
+		try:
+			self.backend._send_messagebus_event(
+				event,
+				{"productId": product_on_depot.productId, "productType": product_on_depot.productType, "depotId": product_on_depot.depotId},
+			)
+		except Exception as err:
+			# The event is sent after the file and database changes have already been committed.
+			logger.error("Failed to send %s for %s: %s", event, product_on_depot.productId, err, exc_info=True)
 
 	def _reset_cache_requests(self, product_id: str, client_ids: list[str]) -> None:
 		"""

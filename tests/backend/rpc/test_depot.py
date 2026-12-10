@@ -7,15 +7,20 @@
 test opsiconfd.backend.rpc.depot
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.exception import BackendError
+from opsi.opsi.messagebus import EventMessage
+from opsi.opsi.package import OpsiPackage, parse_package_content_file
 from opsi.opsi.service.model.object import BoolConfig, OpsiClient, OpsiDepotserver, ProductIcon, ProductOnClient
 
 from opsiconfd.backend.rpc.depot import replace_directory
@@ -54,6 +59,175 @@ def write_package_source(
 	(package_dir / "OPSI" / "control").write_text(control, encoding="utf-8")
 	if failing_script:
 		(package_dir / "OPSI" / failing_script).write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+
+
+def write_netboot_source(package_dir: Path, boot_content: bytes = b"abc") -> Path:
+	"""Write a Netboot package source with BOOT and CLIENT_DATA."""
+	write_package_source(package_dir, "42.0", b"opsi")
+	control_file = package_dir / "OPSI" / "control"
+	control_file.write_text(
+		control_file.read_text(encoding="utf-8").replace("type: localboot", "type: netboot").replace("localboot_new", "netboot_boot"),
+		encoding="utf-8",
+	)
+	boot_dir = package_dir / "BOOT"
+	boot_dir.mkdir()
+	(boot_dir / "kernel.x64").write_bytes(boot_content)
+	return boot_dir
+
+
+def test_depot_installPackage_boot_manifest_uses_effective_product_id(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""Use the forced product ID and a headerless BLAKE3-256 manifest."""
+	write_netboot_source(package_dir)
+	backend.workbench_buildPackage(package_dir.name)
+	package = package_dir / "netboot_boot_42.0-1337.opsi"
+	backend.depot_installPackage(str(package), forceProductId="netboot-renamed", suppressPackageContentFileGeneration=True)
+
+	boot_root = tmp_path / "boot"
+	manifest = boot_root / "netboot-renamed" / "netboot-renamed.files"
+	(entry,) = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	assert entry.filename == "kernel.x64"
+	assert entry.size == 3
+	assert entry.blake3sum == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+	assert manifest.read_text(encoding="utf-8").splitlines() == [f"f 'kernel.x64' 3 {entry.blake3sum}"]
+	assert sorted(path.name for path in boot_root.iterdir()) == ["netboot-renamed"]
+
+
+def test_depot_installPackage_publishes_manifest_with_boot_files(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""The existing directory replacement receives the entire new Boot version."""
+	boot_dir = tmp_path / "boot" / "netboot_boot"
+	manifest_name = "netboot_boot.files"
+	write_netboot_source(package_dir, b"old")
+	backend.workbench_installPackage(package_dir.name)
+	previous_manifest = (boot_dir / manifest_name).read_bytes()
+
+	def check_boot_replacement(new_dir: Path, target: Path, old_dir: Path) -> None:
+		"""Check both versions at the point where the replacement is published."""
+		if target == boot_dir:
+			assert (target / "kernel.x64").read_bytes() == b"old"
+			assert (target / manifest_name).read_bytes() == previous_manifest
+			assert (new_dir / "kernel.x64").read_bytes() == b"abc"
+			assert (new_dir / manifest_name).read_bytes() != previous_manifest
+		replace_directory(new_dir, target, old_dir)
+
+	write_netboot_source(package_dir)
+	with patch("opsiconfd.backend.rpc.depot.replace_directory", side_effect=check_boot_replacement) as replace:
+		backend.workbench_installPackage(package_dir.name)
+
+	assert sum(call.args[1] == boot_dir for call in replace.call_args_list) == 1
+	assert (boot_dir / "kernel.x64").read_bytes() == b"abc"
+	assert (boot_dir / manifest_name).read_bytes() != previous_manifest
+
+
+def test_depot_package_lifecycle_events_follow_successful_operations(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+) -> None:
+	"""Publish exactly one event after each successful operation and its file changes."""
+	product_id = "netboot_boot"
+	depot_id = get_depotserver_id()
+	boot_dir = tmp_path / "boot" / product_id
+	manifest = boot_dir / f"{product_id}.files"
+	events: list[tuple[str, bool]] = []
+
+	def capture_event(message: EventMessage) -> None:
+		"""Check the bus payload and observe the database and Boot state at publication."""
+		if not isinstance(message, EventMessage) or not message.event.startswith("productOnDepot_"):
+			return
+		assert message.channel == f"event:{message.event}"
+		assert message.data == {"productId": product_id, "productType": "NetbootProduct", "depotId": depot_id}
+		products = backend.productOnDepot_getObjects(depotId=depot_id, productId=product_id)
+		assert [product.locked for product in products] == ([] if message.event == "productOnDepot_deleted" else [False])
+		events.append((message.event, manifest.is_file()))
+
+	write_netboot_source(package_dir)
+	with (
+		patch.object(backend, "_messagebus_user_id", "service:worker:boot-test"),
+		patch("opsiconfd.backend.rpc.main.sync_send_message", side_effect=capture_event),
+	):
+		backend.workbench_installPackage(package_dir.name)
+		assert events == [("productOnDepot_created", True)]
+		backend.workbench_installPackage(package_dir.name)
+		assert events[-1] == ("productOnDepot_updated", True)
+
+		shutil.rmtree(package_dir / "BOOT")
+		control_file = package_dir / "OPSI" / "control"
+		control_file.write_text(control_file.read_text(encoding="utf-8").replace("version: 42.0", "version: 43.0"), encoding="utf-8")
+		backend.workbench_installPackage(package_dir.name)
+		assert events[-1] == ("productOnDepot_updated", False)
+		backend.depot_uninstallPackage(product_id)
+		assert not boot_dir.exists()
+
+		write_netboot_source(package_dir)
+		backend.workbench_installPackage(package_dir.name)
+		backend.depot_uninstallPackage(product_id, deleteFiles=False)
+		assert manifest.is_file()
+
+	assert events == [
+		("productOnDepot_created", True),
+		("productOnDepot_updated", True),
+		("productOnDepot_updated", False),
+		("productOnDepot_deleted", False),
+		("productOnDepot_created", True),
+		("productOnDepot_deleted", True),
+	]
+
+
+@pytest.mark.parametrize("has_previous", [False, True], ids=["first-install", "update"])
+def test_depot_package_lifecycle_events_ignore_failed_install_and_rollback(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+	has_previous: bool,
+) -> None:
+	"""Neither a failed install nor its database rollback publishes a lifecycle event."""
+	boot_dir = tmp_path / "boot" / "netboot_boot"
+	if has_previous:
+		write_netboot_source(package_dir, b"old")
+		backend.workbench_installPackage(package_dir.name)
+	write_netboot_source(package_dir, b"new")
+	(package_dir / "OPSI" / "postinst").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+
+	with (
+		patch.object(backend, "_send_messagebus_event", wraps=backend._send_messagebus_event) as send,
+		pytest.raises(BackendError, match="postinst"),
+	):
+		backend.workbench_installPackage(package_dir.name)
+
+	assert not [call for call in send.call_args_list if call.args[0].startswith("productOnDepot_")]
+	if has_previous:
+		assert (boot_dir / "kernel.x64").read_bytes() == b"old"
+		assert (boot_dir / "netboot_boot.files").is_file()
+	else:
+		assert not boot_dir.exists()
+
+
+def test_depot_package_lifecycle_events_ignore_lock_changes_and_failed_uninstall(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+) -> None:
+	"""Do not publish lifecycle events for standalone locks or an unsuccessful removal."""
+	write_netboot_source(package_dir)
+	backend.workbench_installPackage(package_dir.name)
+	product_on_depot = backend.productOnDepot_getObjects(productId="netboot_boot", depotId=get_depotserver_id())[0]
+
+	with patch.object(backend, "_send_messagebus_event", wraps=backend._send_messagebus_event) as send:
+		product_on_depot.setLocked(True)
+		backend.productOnDepot_updateObject(product_on_depot)
+		with pytest.raises(BackendError, match="locked"):
+			backend.depot_uninstallPackage("netboot_boot")
+		product_on_depot.setLocked(False)
+		backend.productOnDepot_updateObject(product_on_depot)
+
+	assert not [call for call in send.call_args_list if call.args[0].startswith("productOnDepot_")]
 
 
 def test_workbench_buildPackage(
@@ -127,6 +301,13 @@ def test_workbench_installPackage(
 
 		backend.workbench_installPackage("testpackage")
 		assert (depot_path / "localboot_new").exists()
+		manifest = depot_path / "localboot_new" / "localboot_new.files"
+		expected = "f 'test.file' 4 e106e9f86412d7e32841e5ac307df443"
+		assert manifest.read_text(encoding="utf-8").splitlines() == [expected]
+
+		manifest.unlink()
+		backend.depot_createPackageContentFile("localboot_new")
+		assert manifest.read_text(encoding="utf-8").splitlines() == [expected]
 
 
 def test_depot_installPackage_boot_dir(
@@ -144,28 +325,42 @@ def test_depot_installPackage_boot_dir(
 	control = CONTROLFILE.read_text(encoding="utf-8").replace("type: localboot", "type: netboot").replace("localboot_new", "netboot_boot")
 	(package_dir / "OPSI" / "control").write_text(control, encoding="utf-8")
 
-	def build_and_install(kernel: bytes | None, client_data: bool = True) -> None:
+	def build_and_install(kernel: bytes | None, client_data: bool = True, include_extra_boot_file: bool = False) -> None:
+		"""Build and install the next package version, optionally with an extra Boot file."""
 		if not client_data:
 			shutil.rmtree(package_dir / "CLIENT_DATA", ignore_errors=True)
 		shutil.rmtree(package_dir / "BOOT", ignore_errors=True)
 		if kernel is not None:
 			(package_dir / "BOOT").mkdir()
 			(package_dir / "BOOT" / "kernel.x64").write_bytes(kernel)
+			if include_extra_boot_file:
+				(package_dir / "BOOT" / "stale.file").write_bytes(b"stale")
 		backend.workbench_installPackage("netboot_boot")
+
+	def assert_boot_manifest(*filenames: str) -> None:
+		"""Check that the manifest accounts for exactly the expected files and bytes."""
+		product_boot_dir = boot_path / "netboot_boot"
+		entries = parse_package_content_file(product_boot_dir / "netboot_boot.files", hash_algorithm=FileHashAlgorithm.BLAKE3)
+		assert [entry.filename for entry in entries] == list(filenames)
+		for entry in entries:
+			path = product_boot_dir / entry.filename
+			assert entry.size == path.stat().st_size
+			assert entry.blake3sum == hash_file(path, algorithm=FileHashAlgorithm.BLAKE3)
 
 	with (
 		patch("opsiconfd.backend.rpc.depot.WORKBENCH_DIR", str(workbench_path)),
 		patch("opsiconfd.backend.rpc.depot.DEPOT_DIR", str(depot_path)),
 		patch("opsiconfd.backend.rpc.depot.PRODUCT_BOOT_DIR", str(boot_path)),
 	):
-		build_and_install(b"kernel-1")
+		build_and_install(b"kernel-1", include_extra_boot_file=True)
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-1"
+		assert_boot_manifest("kernel.x64", "stale.file")
 		assert not (depot_path / "netboot_boot" / "kernel.x64").exists()
 		assert not (depot_path / "netboot_boot" / "BOOT").exists()
 
-		(boot_path / "netboot_boot" / "stale.file").write_bytes(b"stale")
 		build_and_install(b"kernel-2")
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-2"
+		assert_boot_manifest("kernel.x64")
 		assert not (boot_path / "netboot_boot" / "stale.file").exists()
 		assert sorted(p.name for p in boot_path.iterdir()) == ["netboot_boot"]
 
@@ -179,12 +374,71 @@ def test_depot_installPackage_boot_dir(
 		# Package with BOOT only
 		build_and_install(b"kernel-4", client_data=False)
 		assert (boot_path / "netboot_boot" / "kernel.x64").read_bytes() == b"kernel-4"
+		assert_boot_manifest("kernel.x64")
 		assert (depot_path / "netboot_boot").is_dir()
 		assert not any((depot_path / "netboot_boot").iterdir())
 
 		backend.depot_uninstallPackage("netboot_boot")
 		assert not (depot_path / "netboot_boot").exists()
 		assert not (boot_path / "netboot_boot").exists()
+
+
+@pytest.mark.parametrize("has_previous", [False, True], ids=["first-install", "update"])
+@pytest.mark.parametrize(
+	("entry_name", "link_target", "reason"),
+	[
+		("kernel.x64", None, "Boot hash failed"),
+		("bad-link", "/kernel.x64", "absolute"),
+		("bad-link", "../kernel.x64", "leaves"),
+		("bad-link", "missing", "Broken"),
+		("bad-link", "bad-link", "Cyclic"),
+		("bad-link", "dir", "directory"),
+		("netboot_boot.files", "/kernel.x64", "reserved manifest path"),
+	],
+)
+def test_depot_installPackage_rejects_incomplete_boot_manifest(
+	backend: UnprotectedBackend,  # noqa: F811
+	package_dir: Path,
+	tmp_path: Path,
+	monkeypatch: pytest.MonkeyPatch,
+	has_previous: bool,
+	entry_name: str,
+	link_target: str | None,
+	reason: str,
+) -> None:
+	"""Do not publish a Boot version when hashing or symlink validation fails."""
+	product_boot_dir = tmp_path / "boot" / "netboot_boot"
+	previous_manifest = None
+	if has_previous:
+		write_netboot_source(package_dir, b"old")
+		backend.workbench_installPackage(package_dir.name)
+		previous_manifest = (product_boot_dir / "netboot_boot.files").read_bytes()
+
+	write_netboot_source(package_dir, b"new")
+	package_file = backend.workbench_buildPackage(package_dir.name)
+	if link_target is None:
+		monkeypatch.setattr("opsi.opsi.package._associated_files.hash_file", Mock(side_effect=OSError(reason)))
+	else:
+		extract = OpsiPackage.extract_package_archives
+
+		def extract_with_link(package: OpsiPackage, source: Path, destination: Path, **kwargs: Any) -> None:
+			"""Inject a link at the extraction boundary; the builder cannot package every invalid target."""
+			extract(package, source, destination, **kwargs)
+			(destination / "BOOT" / "dir").mkdir()
+			assert link_target is not None
+			(destination / "BOOT" / entry_name).symlink_to(link_target)
+
+		monkeypatch.setattr(OpsiPackage, "extract_package_archives", extract_with_link)
+
+	with pytest.raises(BackendError, match=rf"{entry_name}.*{reason}"):
+		backend.depot_installPackage(package_file)
+
+	if has_previous:
+		assert sorted(path.name for path in product_boot_dir.iterdir()) == ["kernel.x64", "netboot_boot.files"]
+		assert (product_boot_dir / "kernel.x64").read_bytes() == b"old"
+		assert (product_boot_dir / "netboot_boot.files").read_bytes() == previous_manifest
+	else:
+		assert not product_boot_dir.exists()
 
 
 def test_depot_installPackage_icon(

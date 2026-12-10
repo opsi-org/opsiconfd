@@ -1238,7 +1238,7 @@ requires-dist = [
     { name = "pysaml2", specifier = ">=7.5.5" },
     { name = "python-magic", specifier = ">=0.4" },
     { name = "python-multipart", specifier = ">=0.0" },
-    { name = "python-opsi", git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7adab13d8dc1f18a10f827d18301063a0c642eab" },
+    { name = "python-opsi", git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7a997a5218e5d75141fd91c609e57b86966f857c" },
     { name = "qrcode", specifier = ">=8.0" },
     { name = "redis", specifier = ">=8.1" },
     { name = "rich", specifier = ">=13.0" },
@@ -1791,7 +1791,7 @@ wheels = [
 [[package]]
 name = "python-opsi"
 version = "4.3.37.6"
-source = { git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7adab13d8dc1f18a10f827d18301063a0c642eab#7adab13d8dc1f18a10f827d18301063a0c642eab" }
+source = { git = "https://gitlab.uib.gmbh/uib/python-opsi.git?rev=7a997a5218e5d75141fd91c609e57b86966f857c#7a997a5218e5d75141fd91c609e57b86966f857c" }
 dependencies = [
     { name = "aiofiles" },
     { name = "argon2-cffi" },

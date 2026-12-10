@@ -18,8 +18,8 @@ from starlette.concurrency import run_in_threadpool
 
 from opsiconfd import contextvar_client_session
 from opsiconfd.audit_log import audit_log_event_enabled, config_audit_log
-from opsiconfd.auth.role import Role
 from opsiconfd.auth.rights import RightsLookupCache
+from opsiconfd.auth.role import Role
 from opsiconfd.auth.user import User
 from opsiconfd.logging import logger
 from opsiconfd.messagebus.redis import get_websocket_connected_users

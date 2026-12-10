@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -43,8 +44,9 @@ from sqlalchemy.engine.row import Row
 from sqlalchemy.event import listen
 from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
+from sqlalchemy.pool import QueuePool
 
-from opsiconfd import contextvar_client_session, server_timing
+from opsiconfd import contextvar_client_session, contextvar_server_timing, server_timing
 from opsiconfd.config import config
 from opsiconfd.logging import logger
 
@@ -102,6 +104,28 @@ def decode_binary_value(value: str | bytes | None) -> bytes | None:
 	return value
 
 
+# A wait for a database connection longer than this is logged
+CONNECTION_CHECKOUT_WARNING_SECONDS = 1.0
+
+
+class TimedQueuePool(QueuePool):
+	"""
+	QueuePool which measures the time to check out a connection (waiting for a free connection
+	and pre ping). The sum per request is added to the Server-Timing as `database_checkout`.
+	"""
+
+	def connect(self) -> Any:
+		start = time.perf_counter()
+		try:
+			return super().connect()
+		finally:
+			duration = time.perf_counter() - start
+			if (server_timing_values := contextvar_server_timing.get()) is not None:
+				server_timing_values["database_checkout"] = server_timing_values.get("database_checkout", 0.0) + duration * 1000
+			if duration >= CONNECTION_CHECKOUT_WARNING_SECONDS:
+				logger.warning("Waited %0.2f seconds for a database connection (pool: %s)", duration, self.status())
+
+
 class MySQLSession(Session):
 	retry_on_server_has_gone_away = 3
 	retry_on_lost_connection = 10
@@ -113,7 +137,9 @@ class MySQLSession(Session):
 	def execute(self, statement: str, params: Any | None = None) -> Result:  # ty: ignore[incompatible-method-override]
 		attempt = 0
 		retry_wait = 0.01
-		with server_timing("database") as timing:
+		start = time.perf_counter()
+		# The duration of all statements of a request is added up
+		with server_timing("database", accumulate=True):
 			while True:
 				attempt += 1
 				if self.query_log:
@@ -124,7 +150,7 @@ class MySQLSession(Session):
 						"Statement %r with params %r took %0.4f ms",
 						statement,
 						params,
-						timing["database"],
+						(time.perf_counter() - start) * 1000,
 					)
 					return result
 				except DatabaseError as err:
@@ -378,6 +404,7 @@ class MySQLConnection:
 		logger.info("Setting connection pool size to %d/%d", worker_pool_size, worker_pool_max_overflow)
 		self._engine = create_engine(
 			uri,
+			poolclass=TimedQueuePool,
 			pool_pre_ping=True,  # auto reconnect
 			pool_size=worker_pool_size,
 			max_overflow=worker_pool_max_overflow,
@@ -1015,7 +1042,7 @@ class MySQLConnection:
 			query = f"{query} {where} {group_by} {order} {limit_query}"
 			result = session.execute(query, params=params).fetchall()
 
-			with server_timing("database_result_processing"):
+			with server_timing("database_result_processing", accumulate=True):
 				if not result:
 					return []
 

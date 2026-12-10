@@ -9,6 +9,7 @@ test opsiconfd.backend.mysql
 
 import re
 import textwrap
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,9 +23,9 @@ from opsi.exception import OpsiServicePermissionError
 from opsi.opsi.service.model.object import OpsiClient, UnicodeConfig
 from sqlalchemy.event import listen
 
-from opsiconfd import contextvar_client_session
+from opsiconfd import contextvar_client_session, contextvar_server_timing, server_timing
 from opsiconfd.backend.auth import RPCACE
-from opsiconfd.backend.mysql import MySQLConnection
+from opsiconfd.backend.mysql import MySQLConnection, TimedQueuePool
 from opsiconfd.backend.rpc.obj_audit_hardware_on_host import RPCAuditHardwareOnHostMixin
 from tests.utils import UnprotectedBackend, backend, get_config  # noqa: F401
 
@@ -676,3 +677,64 @@ def test_config_unique_system_uuids(backend: UnprotectedBackend) -> None:  # noq
 
 	backend.host_delete(id="test-client1.opsi.org")
 	backend.host_delete(id="test-client2.opsi.org")
+
+
+def test_timed_queue_pool_measures_checkout() -> None:
+	pool = TimedQueuePool(creator=MagicMock, pool_size=1, max_overflow=0, timeout=5)
+	contextvar_server_timing.set({})
+	holder = pool.connect()
+
+	def release() -> None:
+		time.sleep(0.5)
+		holder.close()
+
+	thread = Thread(target=release)
+	thread.start()
+	try:
+		# Waits for the only connection of the pool
+		with patch("opsiconfd.backend.mysql.CONNECTION_CHECKOUT_WARNING_SECONDS", 0.1), patch("opsiconfd.backend.mysql.logger") as logger:
+			connection = pool.connect()
+		connection.close()
+		assert logger.warning.call_count == 1
+	finally:
+		thread.join()
+	timing = contextvar_server_timing.get()
+	assert timing
+	# Checkout without waiting is added to the same request
+	assert 400 <= timing["database_checkout"] < 2000
+	checkout = timing["database_checkout"]
+	pool.connect().close()
+	assert checkout <= timing["database_checkout"] < checkout + 100
+
+
+def test_database_checkout_in_server_timing(backend: UnprotectedBackend) -> None:  # noqa: F811
+	contextvar_server_timing.set({})
+	backend.host_getIdents(type="OpsiConfigserver")
+	timing = contextvar_server_timing.get()
+	assert timing
+	assert "database" in timing
+	assert 0 <= timing["database_checkout"] < 1000
+
+
+def test_server_timing_accumulate() -> None:
+	contextvar_server_timing.set({})
+	for _ in range(3):
+		with server_timing("accumulated", accumulate=True):
+			time.sleep(0.05)
+		with server_timing("replaced"):
+			time.sleep(0.05)
+	timing = contextvar_server_timing.get()
+	assert timing
+	assert 140 <= timing["accumulated"] < 1000
+	assert 40 <= timing["replaced"] < 120
+
+
+def test_database_timing_is_sum_of_statements(backend: UnprotectedBackend) -> None:  # noqa: F811
+	contextvar_server_timing.set({})
+	backend.host_getIdents(type="OpsiConfigserver")
+	timing = contextvar_server_timing.get()
+	assert timing
+	first = timing["database"]
+	backend.host_getIdents(type="OpsiConfigserver")
+	backend.host_getIdents(type="OpsiConfigserver")
+	assert contextvar_server_timing.get()["database"] > first  # ty: ignore[not-subscriptable]

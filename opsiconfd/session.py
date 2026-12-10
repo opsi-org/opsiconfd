@@ -2081,19 +2081,27 @@ async def check_blocked(ip_address: str) -> None:
 	logger.info("Checking if client '%s' is blocked", ip_address)
 	redis = await async_redis_client()
 	ip_key = ip_address_to_redis_key(ip_address)
-	is_blocked = bool(await redis.get(f"{config.redis_key('stats')}:client:blocked:{ip_key}"))
-	if is_blocked:
-		logger.info("Client '%s' is blocked", ip_address)
-		raise ConnectionRefusedError(f"Client '{ip_address}' is blocked")
-
 	now = int(unix_timestamp(millis=True))
 	cmd = (
 		f"ts.range {config.redis_key('stats')}:client:failed_auth:{ip_key} "
 		f"{(now - (config.auth_failures_interval * 1000))} {now} aggregation count {(config.auth_failures_interval * 1000)}"
 	)
 	logger.debug(cmd)
+	# One round trip for the blocked state and the number of failed authentications
+	async with redis.pipeline(transaction=False) as pipe:
+		pipe.get(f"{config.redis_key('stats')}:client:blocked:{ip_key}")
+		pipe.execute_command(cmd)
+		blocked, data = await pipe.execute(raise_on_error=False)
+	if isinstance(blocked, Exception):
+		raise blocked
+	is_blocked = bool(blocked)
+	if is_blocked:
+		logger.info("Client '%s' is blocked", ip_address)
+		raise ConnectionRefusedError(f"Client '{ip_address}' is blocked")
+
 	try:
-		data = await redis.execute_command(cmd)
+		if isinstance(data, Exception):
+			raise data
 		num_failed_auth = int(data[-1][1])
 		logger.debug("num_failed_auth: %s", num_failed_auth)
 	except RedisResponseError as err:

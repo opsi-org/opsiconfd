@@ -34,7 +34,15 @@ from opsiconfd.application import app
 from opsiconfd.auth.const import AuthenticationMethod
 from opsiconfd.auth.shares import resolve_share_path
 from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
-from opsiconfd.session import AccessRole, OPSISession, SessionManager, SessionMiddleware, add_public_paths, get_required_access_role
+from opsiconfd.session import (
+	AccessRole,
+	OPSISession,
+	SessionManager,
+	SessionMiddleware,
+	add_public_paths,
+	check_blocked,
+	get_required_access_role,
+)
 from opsiconfd.utils import asyncio_create_task
 
 from .utils import (  # noqa: F401
@@ -676,3 +684,34 @@ async def test_session_store_modifications_only_writes_modified_attributes(confi
 		assert (await redis.hgetall(session.redis_key)) == data
 	finally:
 		await redis.unlink(ip_key, session.redis_key)
+
+
+async def test_check_blocked(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	address = "10.20.30.40"
+	ip_key = ip_address_to_redis_key(address)
+	blocked_key = f"{config.redis_key('stats')}:client:blocked:{ip_key}"
+	failed_key = f"{config.redis_key('stats')}:client:failed_auth:{ip_key}"
+	with get_config({"max_auth_failures": 3, "auth_failures_interval": 120, "client_block_time": 60}):
+		try:
+			# No statistics
+			await check_blocked(address)
+			assert not await redis.exists(blocked_key)
+
+			# Failed authentications below the limit
+			now = int(unix_timestamp(millis=True))
+			for num in range(2):
+				await redis.execute_command(f"TS.ADD {failed_key} {now - 1000 * (num + 1)} 1")
+			await check_blocked(address)
+			assert not await redis.exists(blocked_key)
+
+			# Limit reached: client gets blocked
+			await redis.execute_command(f"TS.ADD {failed_key} {now - 100} 1")
+			await check_blocked(address)
+			assert 0 < await redis.ttl(blocked_key) <= 60
+
+			# Blocked
+			with pytest.raises(ConnectionRefusedError, match="is blocked"):
+				await check_blocked(address)
+		finally:
+			await redis.unlink(blocked_key, failed_key)

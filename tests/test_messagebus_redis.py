@@ -8,6 +8,7 @@ opsiconfd.messagebus.redis tests
 """
 
 import asyncio
+import threading
 from random import randint
 from typing import Any
 from unittest.mock import patch
@@ -677,3 +678,17 @@ def test_sync_send_messages(config: Config) -> None:  # noqa: F811
 		assert redis.xlen(stream_key) == len(messages)
 	finally:
 		redis.delete(stream_key)
+
+
+async def test_cleanup_channels_does_not_block_event_loop(backend: UnprotectedBackend) -> None:  # noqa: F811
+	threads = []
+	host_get_objects = backend.host_getObjects
+
+	def get_objects(*args: Any, **kwargs: Any) -> Any:
+		threads.append(threading.current_thread())
+		return host_get_objects(*args, **kwargs)
+
+	with patch.object(backend, "host_getObjects", get_objects):
+		await cleanup_channels()
+	assert threads
+	assert threading.current_thread() not in threads

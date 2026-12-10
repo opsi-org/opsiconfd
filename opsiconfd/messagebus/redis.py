@@ -69,13 +69,14 @@ async def cleanup_channels(full: bool = False, trim_approximate: bool = True) ->
 
 	depot_ids = []
 	client_ids = []
-	host_channels = []
-	for host in backend.host_getObjects(attributes=["id"]):
+	host_channels = set()
+	# Database access must not block the event loop
+	for host in await backend.async_call("host_getObjects", attributes=["id"]):
 		if host.getType() in ("OpsiConfigserver", "OpsiDepotserver"):
 			depot_ids.append(host.id)
 		else:
 			client_ids.append(host.id)
-		host_channels.append(get_user_id_for_host(host.id))
+		host_channels.add(get_user_id_for_host(host.id))
 
 	channel_info_suffix = CHANNEL_INFO_SUFFIX.decode("utf-8")
 	stream_keys = set()

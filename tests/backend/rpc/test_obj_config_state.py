@@ -699,6 +699,21 @@ def test_configState_getClientToDepotserver_as_client(
 	assert res["error"]["class"] == "ValueError"
 
 
+@pytest.mark.parametrize("with_defaults", [True, False])
+def test_configState_getValues_wildcard_with_many_config_ids(
+	backend: UnprotectedBackend,  # noqa: F811
+	depot_assignments: dict[str, Any],
+	with_defaults: bool,
+) -> None:
+	object_ids = [depot_assignments["clients"][2].id]
+	expected = backend.configState_getValues(config_ids=["test.c2d.*"], object_ids=object_ids, with_defaults=with_defaults)
+	assert expected[object_ids[0]]
+	# More than 10 config IDs must not disable the wildcard handling
+	config_ids = [f"test.c2d.unknown{idx}" for idx in range(11)] + ["test.c2d.*"]
+	result = backend.configState_getValues(config_ids=config_ids, object_ids=object_ids, with_defaults=with_defaults)
+	assert result == expected
+
+
 def test_configState_getValues_number_of_queries(
 	backend: UnprotectedBackend,  # noqa: F811
 	depot_assignments: dict[str, Any],

@@ -728,30 +728,41 @@ class MySQLConnection:
 			col = columns[f_attr]
 			cond = []
 
+			# Plain values are combined into a single IN condition if there are many of them.
+			# Values with wildcards or operators always need their own condition.
 			if len(values) > 10:
-				param = f"p{len(params) + 1}"
-				cond = [f"`{col.table}`.`{col.column}` IN :{param}"]
-				params[param] = values
-			else:
+				plain_values = []
+				special_values = []
 				for val in values:
-					operator = "="
-					if val is None:
-						operator = "IS"
-					elif isinstance(val, bool):
-						val = int(val)
-					elif isinstance(val, str):
-						if "*" in val:
-							operator = "LIKE"
-							val = val.replace("*", "%").replace("_", r"\_")
-						elif val.startswith(("<=", ">=")):
-							operator = val[:2]
-							val = val[2:]
-						elif val.startswith(("<", ">", "=")):
-							operator = val[0]
-							val = val[1:]
+					if isinstance(val, str) and ("*" in val or val.startswith(("<", ">", "="))):
+						special_values.append(val)
+					else:
+						plain_values.append(val)
+				if plain_values:
 					param = f"p{len(params) + 1}"
-					cond.append(f"`{col.table}`.`{col.column}` {operator} :{param}")
-					params[param] = val
+					cond.append(f"`{col.table}`.`{col.column}` IN :{param}")
+					params[param] = plain_values
+				values = special_values
+
+			for val in values:
+				operator = "="
+				if val is None:
+					operator = "IS"
+				elif isinstance(val, bool):
+					val = int(val)
+				elif isinstance(val, str):
+					if "*" in val:
+						operator = "LIKE"
+						val = val.replace("*", "%").replace("_", r"\_")
+					elif val.startswith(("<=", ">=")):
+						operator = val[:2]
+						val = val[2:]
+					elif val.startswith(("<", ">", "=")):
+						operator = val[0]
+						val = val[1:]
+				param = f"p{len(params) + 1}"
+				cond.append(f"`{col.table}`.`{col.column}` {operator} :{param}")
+				params[param] = val
 
 			conditions.append(" OR ".join(cond))
 

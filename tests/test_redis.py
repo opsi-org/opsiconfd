@@ -30,6 +30,7 @@ from opsiconfd.redis import (
 	Redis,
 	async_delete_locks,
 	async_delete_recursively,
+	async_eval_script,
 	async_get_redis_info,
 	async_redis_client,
 	async_redis_lock,
@@ -37,6 +38,7 @@ from opsiconfd.redis import (
 	delete_locks,
 	delete_recursively,
 	dump,
+	eval_script,
 	get_redis_connections,
 	get_redis_version,
 	pool_disconnect_connections,
@@ -487,3 +489,20 @@ async def test_async_get_redis_info_key_info(config: Config) -> None:  # noqa: F
 		assert info["slowlog"] is not None
 	finally:
 		redis.unlink(*keys)
+
+
+async def test_eval_script() -> None:
+	script = "return ARGV[1] .. ':' .. KEYS[1]"
+	redis = redis_client()
+	async_redis = await async_redis_client()
+	redis.script_flush()
+
+	# Script is not cached in redis (fallback to EVAL), afterwards EVALSHA is used
+	assert eval_script(redis, script, ["key"], "arg") == b"arg:key"
+	with patch.object(Redis, "eval", side_effect=AssertionError("EVAL used")):
+		assert eval_script(redis, script, ["key"], "arg2") == b"arg2:key"
+
+	await async_redis.script_flush()
+	assert await async_eval_script(async_redis, script, ["key"], "arg") == b"arg:key"
+	with patch.object(AsyncRedis, "eval", side_effect=AssertionError("EVAL used")):
+		assert await async_eval_script(async_redis, script, ["key"], "arg2") == b"arg2:key"

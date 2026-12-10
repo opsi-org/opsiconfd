@@ -48,7 +48,7 @@ from opsiconfd.config import DEPRECATED_RPC_CALL_EXPIRE_SECONDS, RPC_DEBUG_DIR, 
 from opsiconfd.logging import logger
 from opsiconfd.messagebus import get_messagebus_worker_id
 from opsiconfd.messagebus.redis import ConsumerGroupMessageReader, send_message
-from opsiconfd.redis import async_redis_client
+from opsiconfd.redis import async_eval_script, async_redis_client
 from opsiconfd.session import OPSISession
 from opsiconfd.utils import asyncio_create_task
 from opsiconfd.worker import Worker
@@ -405,11 +405,10 @@ async def store_rpc_info(
 	data_head, data_tail = msgspec.msgpack.encode(data).split(RPC_NUM_PLACEHOLDER, 1)
 	redis = await async_redis_client()
 	# Increment the RPC counter and store the RPC info in one round trip
-	await redis.eval(
+	await async_eval_script(
+		redis,
 		STORE_RPC_INFO_LUA_SCRIPT,
-		2,
-		f"{redis_prefix_stats}:num_rpcs",
-		f"{redis_prefix_stats}:rpcs",
+		[f"{redis_prefix_stats}:num_rpcs", f"{redis_prefix_stats}:rpcs"],
 		data_head + RPC_NUM_KEY,
 		data_tail,
 		max_rpcs - 1,

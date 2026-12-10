@@ -13,7 +13,6 @@ import base64
 import ctypes
 import errno
 import grp
-import hashlib
 import os
 import random
 import re
@@ -54,7 +53,6 @@ from opsi.opsi.service.server import set_rights
 from opsi.process import run_script_file
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
-from redis.exceptions import NoScriptError
 
 from opsiconfd import __version__, contextvar_client_session
 
@@ -62,7 +60,7 @@ from opsiconfd import __version__, contextvar_client_session
 from opsiconfd.backend.rpc import rpc_method
 from opsiconfd.config import BOOT_DIR, DEPOT_DIR, PACKAGE_SCRIPT_TIMEOUT, PRODUCT_BOOT_DIR, TMP_DIR, WORKBENCH_DIR, config, opsi_config
 from opsiconfd.logging import logger
-from opsiconfd.redis import redis_client
+from opsiconfd.redis import eval_script, redis_client
 from opsiconfd.utils import get_disk_usage, get_file_md5sum
 
 if TYPE_CHECKING:
@@ -149,10 +147,6 @@ end
 return result
 """
 )
-TRANSFER_SLOT_SCRIPT_SHAS = {
-	script: hashlib.sha1(script.encode("utf-8")).hexdigest()
-	for script in (TRANSFER_SLOT_ACQUIRE_SCRIPT, TRANSFER_SLOT_COUNT_SCRIPT, TRANSFER_SLOT_LIST_SCRIPT)
-}
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
 
@@ -369,17 +363,10 @@ def transfer_slot_redis_key(depot_id: str, slot_type: str) -> str:
 	return f"{config.redis_key('slot')}:{depot_id}:{slot_type}"
 
 
-def run_transfer_slot_script(redis: Redis, script: str, keys: list[str], *args: str | int) -> Any:
-	try:
-		return redis.evalsha(TRANSFER_SLOT_SCRIPT_SHAS[script], len(keys), *keys, *args)
-	except NoScriptError:
-		return redis.eval(script, len(keys), *keys, *args)
-
-
 def count_transfer_slots(redis: Redis, depot_id: str) -> int:
 	"""Number of valid transfer slots of the depot (all slot types)."""
 	keys = [transfer_slot_redis_key(depot_id, slot_type) for slot_type in TransferSlotType]
-	return int(run_transfer_slot_script(redis, TRANSFER_SLOT_COUNT_SCRIPT, keys))
+	return int(eval_script(redis, TRANSFER_SLOT_COUNT_SCRIPT, keys))
 
 
 _max_transfer_slots_cache: dict[tuple[str, str], tuple[float, int]] = {}
@@ -624,11 +611,11 @@ class RPCDepotserverMixin(Protocol):
 		if not slot_id:
 			max_slots = self._get_max_transfer_slots_cached(slot_type, depot)
 		# One atomic script call: renew an already acquired slot or take a free one.
-		result = int(run_transfer_slot_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
+		result = int(eval_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
 		if result < 0:
 			# Slot ID is not known (anymore), a new slot is needed
 			max_slots = self._get_max_transfer_slots_cached(slot_type, depot)
-			result = int(run_transfer_slot_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
+			result = int(eval_script(redis, TRANSFER_SLOT_ACQUIRE_SCRIPT, [key], retention_ms, max_slots, slot.redis_member))
 		if result == 1:
 			return slot
 		logger.info("No transfer slot available for depot '%s' (maximum: %d)", depot, max_slots)
@@ -682,7 +669,7 @@ class RPCDepotserverMixin(Protocol):
 		"""
 
 		slot_types = list(TransferSlotType)
-		members_per_type = run_transfer_slot_script(
+		members_per_type = eval_script(
 			redis_client(), TRANSFER_SLOT_LIST_SCRIPT, [transfer_slot_redis_key(depot, slot_type) for slot_type in slot_types]
 		)
 		slots = []

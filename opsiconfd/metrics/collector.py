@@ -23,7 +23,7 @@ from opsiconfd.config import config, get_server_role
 from opsiconfd.logging import get_logger
 from opsiconfd.metrics.metric import AggregationType, DepotMetric, Metric, NodeMetric, SystemMetric, WorkerMetric, ZeroIfMissingType
 from opsiconfd.metrics.registry import MetricsRegistry
-from opsiconfd.redis import async_redis_client
+from opsiconfd.redis import async_eval_script, async_redis_client
 
 if TYPE_CHECKING:
 	from opsiconfd.messagebus.websocket import MessagebusWebsocketStatistics
@@ -309,7 +309,7 @@ class DepotMetricsCollector(MetricsCollector):
 		if "depot:avg_product_data_transfer_slots" in self._metrics:
 			redis = await async_redis_client()
 			keys = [transfer_slot_redis_key(self._depot_id, slot_type) for slot_type in TransferSlotType]
-			used_slots = await redis.eval(TRANSFER_SLOT_COUNT_SCRIPT, len(keys), *keys)
+			used_slots = await async_eval_script(redis, TRANSFER_SLOT_COUNT_SCRIPT, keys)
 			await self.add_value("depot:avg_product_data_transfer_slots", used_slots)
 
 

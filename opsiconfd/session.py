@@ -867,6 +867,34 @@ return valid
 """
 
 
+# KEYS[1] = session, KEYS[2] = set of the session ids of the address
+# ARGV[1] = expiration of the session in seconds, ARGV[2] = number of partial attributes (-1: write all attributes),
+# ARGV[3] = 1 if the session is stored the first time, ARGV[4] = session id,
+# followed by the attribute / value pairs of the partial attributes and the attribute / value pairs of all attributes.
+STORE_SESSION_LUA_SCRIPT = """
+local num_partial = tonumber(ARGV[2])
+local first = 5
+local last = #ARGV
+if num_partial >= 0 and redis.call("EXISTS", KEYS[1]) == 1 then
+	if num_partial == 0 then
+		return 0
+	end
+	last = 4 + 2 * num_partial
+elseif num_partial >= 0 then
+	first = 5 + 2 * num_partial
+else
+	first = 5
+end
+redis.call("HSET", KEYS[1], unpack(ARGV, first, last))
+redis.call("EXPIRE", KEYS[1], ARGV[1])
+if ARGV[3] == "1" then
+	redis.call("SADD", KEYS[2], ARGV[4])
+	redis.call("EXPIRE", KEYS[2], 604800)
+end
+return 1
+"""
+
+
 class OPSISession:
 	_serialization_attributes = (
 		"version",
@@ -1419,17 +1447,21 @@ class OPSISession:
 		self.version = str(uuid.uuid4())
 		self.last_stored = int(unix_timestamp())
 
-		data = self.serialize(list(self._modifications) if modifications_only and await redis.exists(self.redis_key) else None)
-		if data:
-			logger.debug("Store session in redis (version %s)", self.version)
-			async with redis.pipeline() as pipe:
-				pipe.hset(self.redis_key, mapping=data)  # ty: ignore
-				pipe.expire(self.redis_key, self._redis_expiration_seconds)
-				if first_store:
-					ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
-					pipe.sadd(ip_key, self.session_id)
-					pipe.expire(ip_key, 604800)  # One week
-				await pipe.execute()
+		# With modifications_only only the modified attributes are written if the session still exists in redis
+		# (decided in the script), otherwise (e.g. expired in the meantime) all attributes are written.
+		partial_data = self.serialize(list(self._modifications)) if modifications_only else {}
+		data = self.serialize()
+		ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(self.client_addr)}"
+		args: list[Any] = [
+			self._redis_expiration_seconds,
+			len(partial_data) if modifications_only else -1,
+			int(first_store),
+			self.session_id,
+		]
+		for attribute, value in (*partial_data.items(), *data.items()):
+			args.extend((attribute, value))
+		logger.debug("Store session in redis (version %s)", self.version)
+		await async_eval_script(redis, STORE_SESSION_LUA_SCRIPT, [self.redis_key, ip_key], *args)
 
 		self._modifications = {}
 

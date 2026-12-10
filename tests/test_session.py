@@ -641,3 +641,38 @@ async def test_init_new_session_counts_valid_sessions_of_address(config: Config)
 			await OPSISession(client_addr=client_addr).init_new_session()
 	finally:
 		await redis.unlink(ip_key, *[f"{config.redis_key('session')}:{session_id}" for session_id in sessions])
+
+
+async def test_session_store_modifications_only_writes_modified_attributes(config: Config) -> None:  # noqa: F811
+	redis = await async_redis_client()
+	client_addr = "172.10.11.13"
+	session = OPSISession(client_addr=client_addr)
+	session.username = "test"
+	await session.init()
+	ip_key = f"{config.redis_key('address_to_session')}:{ip_address_to_redis_key(client_addr)}"
+	try:
+		await session.store()
+		# First store: session id is registered for the address
+		assert await redis.sismember(ip_key, str(session.session_id))
+		assert 0 < await redis.ttl(session.redis_key) <= 3600
+		assert 0 < await redis.ttl(ip_key) <= 604800
+
+		# Attributes which are not modified are not written
+		await redis.hset(session.redis_key, "username", b"changed-in-redis")
+		await sleep(1)
+		await session.update_last_used()
+		assert list(session.modifications) == ["last_used"]
+		await redis.expire(session.redis_key, 100)
+		await session.store(modifications_only=True)
+		data = await redis.hgetall(session.redis_key)
+		assert data[b"username"] == b"changed-in-redis"
+		assert int(data[b"last_used"]) == session.last_used
+		assert data[b"version"] == str(session.version).encode()
+		assert await redis.ttl(session.redis_key) > 100
+		assert not session.modifications
+
+		# Nothing to store
+		await session.store(modifications_only=True)
+		assert (await redis.hgetall(session.redis_key)) == data
+	finally:
+		await redis.unlink(ip_key, session.redis_key)

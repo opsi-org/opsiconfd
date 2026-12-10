@@ -12,6 +12,7 @@ import uuid
 from asyncio import sleep
 from collections.abc import Generator
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -557,3 +558,47 @@ def test_server_overload(
 		time.sleep(5)
 		response = client.get("/session/authenticated")
 		assert response.status_code == 200
+
+
+async def test_ip_address_in_networks_stays_in_event_loop() -> None:
+	session_module.reset_networks_cache()
+	networks = ("10.0.0.0/8", "192.168.1.5", "2001:db8::/32")
+	# Networks are checked without a thread pool hop and without DNS lookup
+	with (
+		patch("opsiconfd.session.run_in_threadpool", AsyncMock(side_effect=AssertionError("thread pool used"))),
+		patch("opsiconfd.session.getaddrinfo", side_effect=AssertionError("DNS lookup")),
+	):
+		assert await session_module._ip_address_in_networks_or_domains("10.1.2.3", networks)
+		assert await session_module._ip_address_in_networks_or_domains("192.168.1.5", networks)
+		assert await session_module._ip_address_in_networks_or_domains("2001:db8::1", networks)
+		assert await session_module._ip_address_in_networks_or_domains("::ffff:10.1.2.3", networks)
+		assert not await session_module._ip_address_in_networks_or_domains("192.168.1.6", networks)
+		assert not await session_module._ip_address_in_networks_or_domains("11.0.0.1", networks)
+
+
+async def test_ip_address_in_domains_cached() -> None:
+	session_module.reset_networks_cache()
+	lookups: list[str] = []
+
+	def getaddrinfo(host: str, port: int | None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+		lookups.append(host)
+		if host == "resolves.example.corp":
+			return [(2, 1, 6, "", ("1.2.3.4", 0))]
+		raise OSError("Name or service not known")
+
+	domains = ("fails.example.corp", "resolves.example.corp")
+	with patch("opsiconfd.session.getaddrinfo", getaddrinfo):
+		for _ in range(3):
+			assert await session_module._ip_address_in_networks_or_domains("1.2.3.4", domains)
+			assert not await session_module._ip_address_in_networks_or_domains("1.2.3.5", domains)
+		# Every domain is resolved once, including the failed one
+		assert sorted(lookups) == sorted(domains)
+
+		# A matching network is found without any DNS lookup
+		lookups.clear()
+		assert await session_module._ip_address_in_networks_or_domains("10.0.0.1", ("10.0.0.0/8", "other.example.corp"))
+		assert not lookups
+
+		session_module.reset_networks_cache()
+		assert await session_module._ip_address_in_networks_or_domains("1.2.3.4", domains)
+		assert sorted(lookups) == sorted(domains)

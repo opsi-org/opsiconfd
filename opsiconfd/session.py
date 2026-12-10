@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from hmac import compare_digest
-from ipaddress import ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from socket import getaddrinfo
 from typing import Any, Literal
 
@@ -64,7 +64,7 @@ from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.config import config, opsi_config
 from opsiconfd.logging import get_logger
 from opsiconfd.redis import async_redis_client, ip_address_to_redis_key
-from opsiconfd.utils import asyncio_create_task, timed_lru_cache
+from opsiconfd.utils import asyncio_create_task
 from opsiconfd.utils.cryptography import create_token_hash
 from opsiconfd.utils.modules import module_available
 
@@ -1198,11 +1198,7 @@ class OPSISession:
 		self._reset_auth_data()
 
 		max_session_per_ip = config.max_session_per_ip
-		if config.max_sessions_excludes and await run_in_threadpool(
-			_ip_address_in_networks_or_domains,
-			self.client_addr,
-			config.max_sessions_excludes if isinstance(config.max_sessions_excludes, tuple) else tuple(config.max_sessions_excludes),
-		):
+		if config.max_sessions_excludes and await _ip_address_in_networks_or_domains(self.client_addr, config.max_sessions_excludes):
 			logger.debug("Disable max_session_per_ip for address: %s", self.client_addr)
 			max_session_per_ip = 0
 		elif self.client_addr in depot_addresses:
@@ -1950,31 +1946,71 @@ async def _authenticate(*, scope: Scope, username: str, password: str, password_
 	await post_authenticate(scope)
 
 
-# The cache will invalidate after 15 minutes (900 seconds)
-@timed_lru_cache(timeout=900, maxsize=128)
-def _ip_address_in_networks_or_domains(address: str, networks_or_domains: tuple[str]) -> bool:
+# Resolved domain names are cached for 15 minutes (900 seconds)
+DOMAIN_CACHE_TIMEOUT = 900
+_domain_networks_cache: dict[str, tuple[float, tuple[IPv4Network | IPv6Network, ...]]] = {}
+
+
+@lru_cache(maxsize=32)
+def _split_networks_and_domains(
+	networks_or_domains: tuple[str, ...],
+) -> tuple[tuple[IPv4Network | IPv6Network, ...], tuple[str, ...]]:
+	networks: list[IPv4Network | IPv6Network] = []
+	domains: list[str] = []
 	for network_or_domain in networks_or_domains:
 		try:
-			networks = {ip_network(network_or_domain)}
+			networks.append(ip_network(network_or_domain))
 		except ValueError:
-			try:
-				networks = {ip_network(x[4][0]) for x in getaddrinfo(network_or_domain, None)}
-			except Exception as err:
-				logger.warning("Failed to resolve domain name '%s': %s", network_or_domain, err)
-				continue
+			domains.append(network_or_domain)
+	return tuple(networks), tuple(domains)
 
-		if any(ip_address_in_network(address, network) for network in networks):
-			return True
 
-	return False
+def reset_networks_cache() -> None:
+	_split_networks_and_domains.cache_clear()
+	_domain_networks_cache.clear()
+
+
+def _get_cached_domain_networks(domain: str) -> tuple[IPv4Network | IPv6Network, ...] | None:
+	cached = _domain_networks_cache.get(domain)
+	if cached and cached[0] > time.monotonic():
+		return cached[1]
+	return None
+
+
+def _resolve_domains(domains: Iterable[str]) -> None:
+	"""Blocking DNS lookups, must not run in the event loop."""
+	for domain in domains:
+		try:
+			networks = tuple({ip_network(x[4][0]) for x in getaddrinfo(domain, None)})
+		except Exception as err:
+			logger.warning("Failed to resolve domain name '%s': %s", domain, err)
+			networks = ()
+		_domain_networks_cache[domain] = (time.monotonic() + DOMAIN_CACHE_TIMEOUT, networks)
+
+
+async def _ip_address_in_networks_or_domains(address: str, networks_or_domains: Iterable[str]) -> bool:
+	"""
+	Check if the address is part of one of the networks or one of the networks the domain names resolve to.
+
+	Comparing the address with networks is cheap and runs directly in the event loop.
+	Only the DNS lookup of a domain name which is not cached (or expired) runs in the thread pool.
+	"""
+	networks, domains = _split_networks_and_domains(tuple(networks_or_domains))
+	if any(ip_address_in_network(address, network) for network in networks):
+		return True
+	if not domains:
+		return False
+
+	missing_domains = [domain for domain in domains if _get_cached_domain_networks(domain) is None]
+	if missing_domains:
+		await run_in_threadpool(_resolve_domains, missing_domains)
+	return any(ip_address_in_network(address, network) for domain in domains for network in _get_cached_domain_networks(domain) or ())
 
 
 async def check_network(client_addr: str) -> None:
 	if not config.networks:
 		return
-	if await run_in_threadpool(
-		_ip_address_in_networks_or_domains, client_addr, config.networks if isinstance(config.networks, tuple) else tuple(config.networks)
-	):
+	if await _ip_address_in_networks_or_domains(client_addr, config.networks):
 		return
 	raise ConnectionRefusedError(f"Host '{client_addr}' is not allowed to connect")
 
@@ -1982,11 +2018,7 @@ async def check_network(client_addr: str) -> None:
 async def check_admin_network(username: str, client_addr: str) -> None:
 	if not config.admin_networks:
 		return
-	if await run_in_threadpool(
-		_ip_address_in_networks_or_domains,
-		client_addr,
-		config.admin_networks if isinstance(config.admin_networks, tuple) else tuple(config.admin_networks),
-	):
+	if await _ip_address_in_networks_or_domains(client_addr, config.admin_networks):
 		return
 	raise ConnectionRefusedError(f"Admin user '{username}' is not allowed to connect from '{client_addr}'")
 

@@ -30,6 +30,7 @@ from opsiconfd.redis import (
 	Redis,
 	async_delete_locks,
 	async_delete_recursively,
+	async_get_redis_info,
 	async_redis_client,
 	async_redis_lock,
 	decode_redis_result,
@@ -445,3 +446,44 @@ def test_redis_supports_xtrim_minid(redis_version: str, supports_xtrim_minid: bo
 	with patch("opsiconfd.redis.get_redis_version", return_value=redis_version):
 		redis_supports_xtrim_minid.cache_clear()
 		assert redis_supports_xtrim_minid() == supports_xtrim_minid
+
+
+async def test_async_get_redis_info_key_info(config: Config) -> None:  # noqa: F811
+	redis = redis_client()
+	prefix = config.redis_key("perftest-info")
+	keys = [f"{config.redis_key('session')}:{prefix}-{num}" for num in range(700)]
+	keys += [f"{prefix}:stream", f"{prefix}:string", f"{prefix}:hash"]
+	try:
+		with redis.pipeline(transaction=False) as pipe:
+			for key in keys[:700]:
+				pipe.hset(key, mapping={"a": "b"})
+			pipe.xadd(f"{prefix}:stream", {"a": "1"})
+			pipe.xadd(f"{prefix}:stream", {"a": "2"})
+			pipe.set(f"{prefix}:string", "x" * 1000)
+			pipe.hset(f"{prefix}:hash", mapping={"a": "b"})
+			pipe.execute()
+
+		info = await async_get_redis_info(await async_redis_client())
+
+		# Compare with the values of the single commands
+		expected = {"session": {"keys": 0, "memory": 0, "entries": 0}, "misc": {"keys": 0, "memory": 0, "entries": 0}}
+		for key_b in redis.scan_iter(f"{config.redis_key()}:*", count=1000):
+			key_type = "session" if key_b.decode().startswith(config.redis_key("session")) else "misc"
+			if key_type == "misc" and not key_b.decode().startswith(prefix):
+				continue
+			expected[key_type]["keys"] += 1
+			expected[key_type]["memory"] += redis.memory_usage(key_b) or 0
+			try:
+				expected[key_type]["entries"] += redis.xlen(key_b)
+			except Exception:
+				pass
+		assert info["key_info"]["session"]["keys"] >= 700
+		assert info["key_info"]["session"]["keys"] == expected["session"]["keys"]
+		assert info["key_info"]["session"]["memory"] == expected["session"]["memory"]
+		assert info["key_info"]["session"]["entries"] == expected["session"]["entries"] == 0
+		assert info["key_info"]["misc"]["keys"] >= 3
+		assert info["key_info"]["misc"]["entries"] >= 2
+		assert info["key_info"]["misc"]["memory"] >= 1000
+		assert info["slowlog"] is not None
+	finally:
+		redis.unlink(*keys)

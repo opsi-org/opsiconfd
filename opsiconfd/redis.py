@@ -438,32 +438,42 @@ async def async_get_redis_info(client: AsyncRedis) -> dict[str, Any]:
 		"misc": {"keys": [], "memory": 0, "entries": 0, "prefixes": []},
 	}
 
-	async for key in client.scan_iter(f"{conf.redis_key()}:*", count=1000):
-		key = key.decode("utf8")
-		matched_key_type = ""
-		for key_type, info in key_info.items():
-			for prefix in info["prefixes"]:  # ty: ignore[not-iterable]
-				if key.startswith(prefix):
-					matched_key_type = key_type
-					break
-		matched_key_type = matched_key_type or "misc"
-		key_info[matched_key_type]["keys"].append(key)  # ty: ignore[missing-union-attribute]
-		try:
-			command = f"MEMORY USAGE {key}"
-			key_info[matched_key_type]["memory"] += (  # ty: ignore[unsupported-operator]
-				await client.execute_command(command)
-			) or 0
-		except ResponseError as err:
-			from opsiconfd.logging import logger
+	async def process_keys(keys: list[str]) -> None:
+		# One round trip for a batch of keys
+		async with client.pipeline(transaction=False) as pipe:
+			for key in keys:
+				pipe.memory_usage(key)
+				pipe.xlen(key)
+			results = await pipe.execute(raise_on_error=False)
 
-			logger.error("Redis command %r failed: %s", command, err, exc_info=True)
-		try:
-			key_info[matched_key_type]["entries"] += (  # ty: ignore[unsupported-operator]
-				await client.execute_command(f"XLEN {key}")
-			) or 0
-		except ResponseError:
-			# Wrong key type
-			pass
+		for num, key in enumerate(keys):
+			matched_key_type = ""
+			for key_type, info in key_info.items():
+				for prefix in info["prefixes"]:  # ty: ignore[not-iterable]
+					if key.startswith(prefix):
+						matched_key_type = key_type
+						break
+			matched_key_type = matched_key_type or "misc"
+			key_info[matched_key_type]["keys"].append(key)  # ty: ignore[missing-union-attribute]
+			memory, entries = results[2 * num], results[2 * num + 1]
+			if isinstance(memory, ResponseError):
+				from opsiconfd.logging import logger
+
+				logger.error("Redis command 'MEMORY USAGE %s' failed: %s", key, memory)
+			else:
+				key_info[matched_key_type]["memory"] += memory or 0  # ty: ignore[unsupported-operator]
+			# A ResponseError means wrong key type
+			if not isinstance(entries, ResponseError):
+				key_info[matched_key_type]["entries"] += entries or 0  # ty: ignore[unsupported-operator]
+
+	batch: list[str] = []
+	async for key_b in client.scan_iter(f"{conf.redis_key()}:*", count=1000):
+		batch.append(key_b.decode("utf8"))
+		if len(batch) >= 500:
+			await process_keys(batch)
+			batch = []
+	if batch:
+		await process_keys(batch)
 
 	def decode_value(key: str, value: Any) -> Any:
 		if isinstance(value, dict):

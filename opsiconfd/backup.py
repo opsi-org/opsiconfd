@@ -71,6 +71,19 @@ OBJECT_CLASSES = (
 
 BACKUP_TIME_TOLERANCE = round((config.max_backup_age * 0.10 + 1) * 60 * 60)  # 10% + 1h tolerance
 
+# Object classes with many entries per host are read in chunks of hosts: class -> (table, host column = filter attribute).
+# Values are taken from the table column so that rows of unknown hosts are not skipped.
+OBJECT_CHUNK_SOURCES = {
+	"ConfigState": ("CONFIG_STATE", "objectId"),
+	"ProductPropertyState": ("PRODUCT_PROPERTY_STATE", "objectId"),
+	"ProductOnClient": ("PRODUCT_ON_CLIENT", "clientId"),
+	"AuditSoftwareOnClient": ("SOFTWARE_CONFIG", "clientId"),
+	"AuditHardwareOnHost": ("HOST", "hostId"),
+	"LicenseOnClient": ("LICENSE_ON_CLIENT", "clientId"),
+}
+BACKUP_HOST_CHUNK_SIZE = 100
+RESTORE_OBJECT_CHUNK_SIZE = 10_000
+
 
 @contextmanager
 def maintenance_mode(
@@ -145,6 +158,28 @@ def get_config_files() -> dict[str, Path]:
 	return config_files
 
 
+def get_object_hashes(backend: Any, obj_class: str) -> list[dict[str, Any]]:
+	method = getattr(backend, f"{obj_class[0].lower()}{obj_class[1:]}_getObjects")
+	source = OBJECT_CHUNK_SOURCES.get(obj_class)
+	if not source:
+		return [obj.to_hash() for obj in method()]
+
+	table, column = source
+	with backend._mysql.session() as session:
+		query = f"SELECT DISTINCT `{column}` FROM `{table}` ORDER BY `{column}`"
+		values = [row[0] for row in session.execute(query).fetchall()]
+
+	# Values with wildcards or operators would be interpreted by the filter
+	if len(values) <= BACKUP_HOST_CHUNK_SIZE or any("*" in val or val.startswith(("<", ">", "=")) for val in values):
+		return [obj.to_hash() for obj in method()]
+
+	hashes: list[dict[str, Any]] = []
+	for pos in range(0, len(values), BACKUP_HOST_CHUNK_SIZE):
+		chunk = values[pos : pos + BACKUP_HOST_CHUNK_SIZE]
+		hashes.extend(obj.to_hash() for obj in method(**{column: chunk}))
+	return hashes
+
+
 @clear_check_cache(check_id="opsi_backup")
 def create_backup(
 	backup_file: Path | None = None,
@@ -157,7 +192,8 @@ def create_backup(
 	maintenance: bool = True,
 	maintenance_address_exceptions: list[str] | None = None,
 	progress: Progress | None = None,
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, dict[str, Any]] | None:
+	"""Returns the backup data only if no backup file is given."""
 	if get_server_role() != "configserver":
 		raise RuntimeError("Not a config server")
 
@@ -202,8 +238,7 @@ def create_backup(
 				logger.notice("Fetching objects of type %s", obj_class)
 				if progress:
 					progress.console.print(f"Backing up objects of type [bold]{obj_class}[/bold]")
-				method = getattr(backend, f"{obj_class[0].lower()}{obj_class[1:]}_getObjects")
-				data["objects"][obj_class] = [o.to_hash() for o in method()]
+				data["objects"][obj_class] = get_object_hashes(backend, obj_class)
 				logger.info("Read %d objects of type %s", len(data["objects"][obj_class]), obj_class)
 				if progress:
 					progress.advance(backup_task)
@@ -254,23 +289,30 @@ def create_backup(
 			progress.console.print(f"Encoding data to {file_encoding}")
 		encode = json.encode if file_encoding == "json" else msgpack.encode
 		bdata = encode(data)
+		# Not needed anymore, free before compressing
+		del data
 
 		logger.notice("Compressing data with %s", file_compression)
 		if progress:
 			progress.console.print(f"Compressing data with {file_compression}")
 		bdata = compress(bdata, compression=file_compression)
 
+		# Written part by part to avoid another copy of the whole data
+		parts: tuple[bytes, ...] = (bdata,)
+		del bdata
 		if password:
 			logger.notice("Encrypting data")
 			if progress:
 				progress.console.print("Encrypting data")
-			ciphertext, key_salt, mac_tag, nonce = aes_encrypt_with_password(plaintext=bdata, password=password)
-			bdata = b"{aes-256-gcm-sha256}" + key_salt + mac_tag + nonce + ciphertext
+			ciphertext, key_salt, mac_tag, nonce = aes_encrypt_with_password(plaintext=parts[0], password=password)
+			parts = (b"{aes-256-gcm-sha256}", key_salt, mac_tag, nonce, ciphertext)
 
 		logger.notice("Writing data to file %s", backup_file)
 		if progress:
 			progress.console.print("Writing data to file")
-		backup_file.write_bytes(bdata)
+		with backup_file.open("wb") as fh:
+			for part in parts:
+				fh.write(part)
 
 		if progress:
 			progress.update(file_task, total=1, completed=True)
@@ -280,7 +322,7 @@ def create_backup(
 			f"{config.redis_key('stats')}:backup", ex=int(config.max_backup_age) * 60 * 60 + BACKUP_TIME_TOLERANCE, value=now.timestamp()
 		)
 
-		return data
+		return None
 
 
 def read_backup_file_data(backup_file: Path, progress: Progress | None = None, password: str | None = None) -> dict:
@@ -303,10 +345,13 @@ def read_backup_file_data(backup_file: Path, progress: Progress | None = None, p
 		if pos == -1 or pos > 30 or bdata[1:pos] != b"aes-256-gcm-sha256":
 			raise RuntimeError("Failed to decrypt data")
 		pos += 1
-		key_salt = bdata[pos : pos + 32]
-		mac_tag = bdata[pos + 32 : pos + 48]
-		nonce = bdata[pos + 48 : pos + 64]
-		bdata = aes_decrypt_with_password(ciphertext=bdata[pos + 64 :], key_salt=key_salt, mac_tag=mac_tag, nonce=nonce, password=password)
+		view = memoryview(bdata)
+		key_salt = bytes(view[pos : pos + 32])
+		mac_tag = bytes(view[pos + 32 : pos + 48])
+		nonce = bytes(view[pos + 48 : pos + 64])
+		# Slice as view to avoid a copy of the whole ciphertext
+		bdata = aes_decrypt_with_password(ciphertext=view[pos + 64 :], key_salt=key_salt, mac_tag=mac_tag, nonce=nonce, password=password)
+		del view
 		head = bdata[0:4].hex()
 
 	compression = None
@@ -348,6 +393,8 @@ def restore_backup(
 ) -> None:
 	with redis_lock("backup-restore", acquire_timeout=10.0, lock_timeout=12 * 3600):
 		data = {}
+		# Data read from file is owned by this function and can be released early
+		from_file = isinstance(data_or_file, Path)
 		if isinstance(data_or_file, Path):
 			backup_file = data_or_file
 			data = read_backup_file_data(backup_file=backup_file, progress=progress, password=password)
@@ -448,17 +495,19 @@ def restore_backup(
 					method = getattr(backend, f"{method_prefix}_insertObject")
 					if batch:
 						method = getattr(backend, f"{method_prefix}_bulkInsertObjects", getattr(backend, f"{method_prefix}_createObjects"))
-						logger.info("Batch inserting %d objects", len(objects))
-						try:
-							method(objects)
-						except Exception as err:
-							if not ignore_errors:
-								raise
-							logger.error(err)
+						for pos in range(0, num_objects, RESTORE_OBJECT_CHUNK_SIZE):
+							chunk = objects[pos : pos + RESTORE_OBJECT_CHUNK_SIZE]
+							logger.info("Batch inserting %d objects", len(chunk))
+							try:
+								method(chunk)
+							except Exception as err:
+								if not ignore_errors:
+									raise
+								logger.error(err)
+								if progress:
+									progress.console.print(f"[red]Ignoring error: {err}[/red]")
 							if progress:
-								progress.console.print(f"[red]Ignoring error: {err}[/red]")
-						if progress:
-							progress.advance(restore_task, advance=num_objects)
+								progress.advance(restore_task, advance=len(chunk))
 					else:
 						for obj in objects:
 							logger.trace("Insert %s object: %s", obj_class, obj)
@@ -473,15 +522,19 @@ def restore_backup(
 							if progress:
 								progress.advance(restore_task)
 
+					if from_file:
+						data["objects"].pop(obj_class, None)
+						del objects
+
 				if redis_data and data.get("redis", {}).get("dumped_keys"):
 					logger.notice("Restoring redis data")
-					dumped_keys = [DumpedKey.from_dict(k) for k in data["redis"]["dumped_keys"]]
+					raw_keys = data["redis"]["dumped_keys"]
 					if progress:
-						progress.console.print(f"Restoring {len(dumped_keys)} redis keys")
+						progress.console.print(f"Restoring {len(raw_keys)} redis keys")
 						redis_task = progress.add_task("Restoring redis data", total=None)
 
 					delete_recursively(config.redis_key(), excludes=[config.redis_key("locks")])
-					restore(dumped_keys)
+					restore(DumpedKey.from_dict(k) for k in raw_keys)
 					setup_metric_downsampling()
 					if progress:
 						progress.update(redis_task, total=1, completed=True)

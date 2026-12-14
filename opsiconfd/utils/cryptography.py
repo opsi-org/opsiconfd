@@ -51,8 +51,8 @@ def aes_encrypt_with_password(plaintext: bytes, password: str) -> tuple[bytes, b
 	return ciphertext, key_salt, mac_tag, bytes(cipher.nonce)
 
 
-def aes_decrypt_with_password(ciphertext: bytes, key_salt: bytes, mac_tag: bytes, nonce: bytes, password: str) -> bytes:
-	if not isinstance(ciphertext, bytes):
+def aes_decrypt_with_password(ciphertext: bytes | memoryview, key_salt: bytes, mac_tag: bytes, nonce: bytes, password: str) -> bytes:
+	if not isinstance(ciphertext, (bytes, memoryview)):
 		raise TypeError("Ciphertext must be bytes")
 	if not isinstance(password, str):
 		raise TypeError("Password must be string")

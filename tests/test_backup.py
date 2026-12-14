@@ -25,7 +25,14 @@ from opsi.opsi.service.model.object import LocalbootProduct, ProductIcon
 from opsiconfd.application import NormalState, app
 from opsiconfd.backend import get_unprotected_backend
 from opsiconfd.backend.mysql import MySQLConnection
-from opsiconfd.backup import create_backup, get_config_files, restore_backup
+from opsiconfd.backup import (
+	OBJECT_CHUNK_SOURCES,
+	create_backup,
+	get_config_files,
+	get_object_hashes,
+	read_backup_file_data,
+	restore_backup,
+)
 from opsiconfd.main.backup import backup_extract_main, backup_main, restore_main
 
 from .test_application import (  # noqa: F401
@@ -168,6 +175,26 @@ def test_create_backup(
 		thread.join(5)
 
 
+def test_get_object_hashes_chunked() -> None:
+	backend = get_unprotected_backend()
+	for obj_class in OBJECT_CHUNK_SOURCES:
+		expected = get_object_hashes(backend, obj_class)
+		with patch("opsiconfd.backup.BACKUP_HOST_CHUNK_SIZE", 1):
+			chunked = get_object_hashes(backend, obj_class)
+		key = lambda obj: json.dumps(obj, sort_keys=True, default=str)
+		assert sorted(chunked, key=key) == sorted(expected, key=key), obj_class
+
+
+def test_backup_file_encrypted(tmp_path: Path) -> None:
+	backup_file = tmp_path / "test_backup.msgpack.lz4.aes"
+	with get_config({"add_config_files": []}):
+		assert create_backup(backup_file=backup_file, maintenance=False, redis_data=False, password="secret") is None
+	assert backup_file.read_bytes().startswith(b"{aes-256-gcm-sha256}")
+	data = read_backup_file_data(backup_file, password="secret")
+	assert data["meta"]["type"] == "opsiconfd_backup"
+	assert data["objects"]["Host"]
+
+
 def test_restore_backup(app_state_reader: AppStateReaderThread) -> None:  # noqa: F811
 	initalized_event = Event()
 	thread = Thread(
@@ -308,7 +335,8 @@ def test_backup_extract(
 		# Create a test backup
 		backup_file = tmp_path / "test_backup.msgpack.lz4"
 		with get_config({"add_config_files": []}):
-			backup = create_backup(backup_file=backup_file)
+			assert create_backup(backup_file=backup_file) is None
+		backup = read_backup_file_data(backup_file)
 
 		# Test extraction
 		extract_dir = tmp_path / "extracted"

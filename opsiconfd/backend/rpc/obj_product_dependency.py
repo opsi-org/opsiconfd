@@ -350,6 +350,9 @@ class RPCProductDependencyMixin(Protocol):
 						logger.debug("New dependency found: %r", dependency)
 						self.dependencies[product.id].append(dependency)
 
+					dep_product: Product | None = None
+					dep_poc: ProductOnClient | None = None
+					rfc_product_id: str | None = None
 					try:
 						dep_product_on_depot = get_product_on_depot(
 							depot_id=self.depot_id,
@@ -358,7 +361,7 @@ class RPCProductDependencyMixin(Protocol):
 							package_version=dependency.requiredPackageVersion,
 						)
 						dep_product = get_product(
-							product_id=dependency.requiredProductId,
+							product_id=dep_product_on_depot.productId,
 							product_version=dep_product_on_depot.productVersion,
 							package_version=dep_product_on_depot.packageVersion,
 						)
@@ -366,47 +369,63 @@ class RPCProductDependencyMixin(Protocol):
 						OpsiProductNotAvailableError,
 						OpsiProductNotAvailableOnDepotError,
 					) as err:
-						if not ignore_unavailable_products:
-							raise
-						logger.info(err)
-						continue
+						# The base product may not exist at all if only RFC variants are provided
+						rfc_product_id = rfc_products_by_client_id.get(client_id, {}).get(dependency.requiredProductId)
+						if not rfc_product_id:
+							if not ignore_unavailable_products:
+								raise
+							logger.info(err)
+							continue
+						logger.debug("Required product not available, trying RFC product %r: %s", rfc_product_id, err)
 
-					dep_poc = get_product_on_client(
-						product_id=dep_product.id,
-						product_type=dep_product.getType(),
-						client_id=client_id,
-					)
-					if dep_poc.actionRequest in (None, "none") and rfc_products_by_client_id:
-						rfc_product_id = rfc_products_by_client_id.get(client_id, {}).get(dep_product.id)
-						if rfc_product_id:
-							# There is an action request set for a RFC product and not for the base product
-							# Use the RFC product for the dependency
-							try:
-								dep_product_on_depot = get_product_on_depot(
-									depot_id=self.depot_id,
-									product_id=rfc_product_id,
-									product_version=dependency.requiredProductVersion,
-									package_version=dependency.requiredPackageVersion,
-								)
-								dep_product = get_product(
-									product_id=rfc_product_id,
-									product_version=dep_product_on_depot.productVersion,
-									package_version=dep_product_on_depot.packageVersion,
-								)
-								dep_poc_rfc = get_product_on_client(
-									product_id=dep_product.id,
-									product_type=dep_product.getType(),
-									client_id=client_id,
-								).clone()
-								if dep_poc.installationStatus == "installed":
-									dep_poc_rfc.installationStatus = "installed"
-								dep_poc = dep_poc_rfc
-								logger.info("Using rfc product: %s", dep_poc_rfc)
-							except (
-								OpsiProductNotAvailableError,
-								OpsiProductNotAvailableOnDepotError,
-							) as err:
-								logger.debug("RFC product not available: %s", err)
+					if dep_product:
+						dep_poc = get_product_on_client(
+							product_id=dep_product.id,
+							product_type=dep_product.getType(),
+							client_id=client_id,
+						)
+						if dep_poc.actionRequest in (None, "none"):
+							rfc_product_id = rfc_products_by_client_id.get(client_id, {}).get(dep_product.id)
+						else:
+							rfc_product_id = None
+
+					if rfc_product_id:
+						# There is an action request set for a RFC product and not for the base product
+						# Use the RFC product for the dependency
+						try:
+							rfc_product_on_depot = get_product_on_depot(
+								depot_id=self.depot_id,
+								product_id=rfc_product_id,
+								product_version=dependency.requiredProductVersion,
+								package_version=dependency.requiredPackageVersion,
+							)
+							rfc_product = get_product(
+								product_id=rfc_product_id,
+								product_version=rfc_product_on_depot.productVersion,
+								package_version=rfc_product_on_depot.packageVersion,
+							)
+							dep_poc_rfc = get_product_on_client(
+								product_id=rfc_product.id,
+								product_type=rfc_product.getType(),
+								client_id=client_id,
+							).clone()
+							if dep_poc and dep_poc.installationStatus == "installed":
+								dep_poc_rfc.installationStatus = "installed"
+							dep_product = rfc_product
+							dep_poc = dep_poc_rfc
+							logger.info("Using rfc product: %s", dep_poc_rfc)
+						except (
+							OpsiProductNotAvailableError,
+							OpsiProductNotAvailableOnDepotError,
+						) as err:
+							if not dep_product:
+								if not ignore_unavailable_products:
+									raise
+								logger.info(err)
+								continue
+							logger.debug("RFC product not available: %s", err)
+
+					assert dep_product and dep_poc
 
 					required_action = dependency.requiredAction
 					required = True

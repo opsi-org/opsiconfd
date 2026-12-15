@@ -1766,6 +1766,76 @@ def test_get_product_action_groups_installation_manager_rfc(
 			assert expected_actions[poc.actionSequence] == (poc.productId, poc.actionRequest)
 
 
+def test_get_product_action_groups_rfc_only_base_not_on_depot(
+	backend: UnprotectedBackend,  # noqa: F811
+) -> None:
+	"""A dependency on a base product must be resolved to the RFC product if the base product does not exist on the depot."""
+	client_id = "test-client.opsi.org"
+	depot_id = get_depotserver_id()
+
+	backend.host_createOpsiClient(id=client_id)
+	backend.configState_createObjects([ConfigState(configId="clientconfig.depot.id", objectId=client_id, values=[depot_id])])
+
+	product_ids = ("ims-explorer--rfc1", "ibm-installation-manager--rfc1")
+	backend.product_createObjects(
+		[
+			LocalbootProduct(
+				id=product_id,
+				productVersion="1.0",
+				packageVersion="1",
+				priority=0,
+				setupScript="setup.opsiscript",
+				uninstallScript="uninstall.opsiscript",
+			)
+			for product_id in product_ids
+		]
+	)
+	backend.productOnDepot_createObjects(
+		[
+			ProductOnDepot(productId=product_id, productType="localboot", productVersion="1.0", packageVersion="1", depotId=depot_id)
+			for product_id in product_ids
+		]
+	)
+	backend.productDependency_createObjects(
+		[
+			ProductDependency(
+				productId="ims-explorer--rfc1",
+				productVersion="1.0",
+				packageVersion="1",
+				productAction=action,
+				requiredProductId="ibm-installation-manager",
+				requiredInstallationStatus="installed",
+				requirementType="before",
+			)
+			for action in ("setup", "uninstall")
+		]
+	)
+
+	for status, action, expected_product_ids in (
+		("installed", "uninstall", ["ims-explorer--rfc1", "ibm-installation-manager--rfc1"]),
+		("not_installed", "setup", ["ibm-installation-manager--rfc1", "ims-explorer--rfc1"]),
+	):
+		res = backend.get_product_action_groups(
+			[
+				ProductOnClient(
+					productId=product_id,
+					productType="localboot",
+					clientId=client_id,
+					installationStatus=status,
+					actionRequest=action,
+				)
+				for product_id in product_ids
+			]
+		)[client_id]  # ty: ignore[invalid-argument-type]
+
+		action_pocs = sorted(
+			(poc for group in res for poc in group.product_on_clients if poc.actionSequence is not None and poc.actionSequence > -1),
+			key=lambda poc: cast(int, poc.actionSequence),
+		)
+		assert [poc.productId for poc in action_pocs] == expected_product_ids
+		assert all(poc.actionRequest == action for poc in action_pocs)
+
+
 def test_get_product_action_groups_installation_novm_rfc(
 	backend: UnprotectedBackend,  # noqa: F811
 ) -> None:

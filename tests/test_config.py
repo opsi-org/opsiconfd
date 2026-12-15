@@ -17,10 +17,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from opsi.opsi.service.model.object import AuditLogEventType
 from rich.text import Text
 
+from opsiconfd.audit_log import audit_log_event_enabled
+from opsiconfd.config import audit_log_event_actor, ip_address, mask_secrets, network_address, str2bool
 from opsiconfd.config import config as opsiconfd_config
-from opsiconfd.config import ip_address, mask_secrets, network_address, str2bool
 
 from .utils import (  # noqa: F401
 	OpsiconfdTestClient,
@@ -98,6 +100,31 @@ def test_str2bool(value: Any, expected_value: bool) -> None:
 def test_cmdline(arguments: list[str], config_name: str, expected_value: Any) -> None:
 	with get_config(arguments) as conf:
 		assert getattr(conf, config_name) == expected_value
+
+
+def test_audit_log_exclude_actors() -> None:
+	arguments = ["--audit-log-exclude-actors", "authentication.login.succeeded:client", "authentication.logout:client"]
+	with get_config(arguments) as conf:
+		assert conf.audit_log_exclude_actors == ["authentication.login.succeeded:client", "authentication.logout:client"]
+	with get_config([]) as conf:
+		assert conf.audit_log_exclude_actors == []
+
+
+@pytest.mark.parametrize("value", ["authentication.login.succeeded", "unknown.event:client", "authentication.logout:robot", ":client"])
+def test_audit_log_event_actor_invalid(value: str) -> None:
+	with pytest.raises(ArgumentTypeError):
+		audit_log_event_actor(value)
+
+
+def test_audit_log_event_enabled_exclude_actors() -> None:
+	event = AuditLogEventType.AUTHENTICATION_LOGIN_SUCCEEDED
+	other_event = AuditLogEventType.AUTHENTICATION_LOGOUT
+	conf = {"audit_log_enabled": True, "audit_log_exclude_actors": [f"{event.value}:client"]}
+	with patch("opsiconfd.audit_log.module_available", return_value=True), get_config(conf):
+		assert audit_log_event_enabled(event) is True
+		assert audit_log_event_enabled(event, "user") is True
+		assert audit_log_event_enabled(event, "client") is False
+		assert audit_log_event_enabled(other_event, "client") is True
 
 
 def test_restore_cmdline_keep_users() -> None:

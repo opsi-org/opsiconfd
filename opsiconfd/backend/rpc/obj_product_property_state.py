@@ -40,14 +40,14 @@ class RPCProductPropertyStateMixin(Protocol):
 	) -> None:
 		if not product_property_states:
 			return
-		if not audit_log_event_enabled(event_type):
+		session = contextvar_client_session.get()
+		if not audit_log_event_enabled(event_type, session.user_type if session else None):
 			return
 
 		object_ids = sorted({pps.objectId for pps in product_property_states})
 		client_ids = set(self.host_getIdents(returnType="str", type="OpsiClient", id=object_ids))
 		depot_ids = set(self.host_getIdents(returnType="str", type="OpsiDepotserver", id=object_ids))
 
-		session = contextvar_client_session.get()
 		audit_logs = []
 		for pps in product_property_states:
 			if pps.objectId in client_ids:

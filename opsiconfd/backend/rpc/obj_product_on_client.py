@@ -43,16 +43,17 @@ class RPCProductOnClientMixin(Protocol):
 		return product_on_clients, [poc for poc, supplied in zip(product_on_clients, action_request_supplied) if supplied]
 
 	def _productOnClient_audit_action_request_set(self: BackendProtocol, productOnClients: list[ProductOnClient]) -> None:
-		if not productOnClients or not audit_log_event_enabled(AuditLogEventType.CLIENT_PRODUCT_ACTION_REQUEST):
+		session = contextvar_client_session.get()
+		actor_type = session.user_type if session else None
+		if not productOnClients or not audit_log_event_enabled(AuditLogEventType.CLIENT_PRODUCT_ACTION_REQUEST, actor_type):
 			return
 
-		session = contextvar_client_session.get()
 		username = session.username if session else None
 		audit_logs = [
 			AuditLog(
 				eventType=AuditLogEventType.CLIENT_PRODUCT_ACTION_REQUEST,
 				username=username,
-				actorType=session.user_type if session else None,
+				actorType=actor_type,
 				actorId=username,
 				clientAddress=session.client_addr if session else None,
 				userAgent=session.user_agent if session and session.user_agent else None,

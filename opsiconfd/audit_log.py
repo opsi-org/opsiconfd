@@ -32,7 +32,7 @@ def get_unprotected_backend():
 
 
 @lru_cache(maxsize=128)
-def audit_log_event_enabled(event_type: AuditLogEventType) -> bool:
+def audit_log_event_enabled(event_type: AuditLogEventType, actor_type: str | None = None) -> bool:
 	if not config.audit_log_enabled or not config.audit_log_events:
 		return False
 	if not module_available("audit_log"):
@@ -43,7 +43,9 @@ def audit_log_event_enabled(event_type: AuditLogEventType) -> bool:
 			configured_events.add(AuditLogEventType(configured_event).value)
 		except Exception:
 			configured_events.add(str(configured_event))
-	return event_type.value in configured_events
+	if event_type.value not in configured_events:
+		return False
+	return not (actor_type and f"{event_type.value}:{actor_type}" in set(config.audit_log_exclude_actors or []))
 
 
 def _audit_auth_methods(session: OPSISession) -> list[str] | None:
@@ -129,10 +131,10 @@ async def audit_authentication_event(
 	failure_reason: AuditLogAuthenticationFailureReason | None = None,
 	logout_reason: AuditLogAuthenticationLogoutReason | None = None,
 ) -> None:
-	if not audit_log_event_enabled(event_type):
+	session: OPSISession | None = scope.get("session")
+	if not audit_log_event_enabled(event_type, session.user_type if session else None):
 		return
 	try:
-		session: OPSISession | None = scope.get("session")
 		# The username is an empty string if the authentication failed before a user was identified
 		username = (session.username if session else None) or None
 		actor_type = session.user_type if session else None
@@ -181,7 +183,7 @@ async def audit_terminal_event(
 		host_id: Target client or server host id.
 		terminal_id: Messagebus terminal id.
 	"""
-	if not audit_log_event_enabled(event_type):
+	if not audit_log_event_enabled(event_type, session.user_type):
 		return
 	try:
 		username = session.username

@@ -272,6 +272,19 @@ def str_lower(value: str) -> str:
 	return str(value).lower()
 
 
+AUDIT_LOG_ACTOR_TYPES = ("user", "depot", "client", "agent")
+
+
+def audit_log_event_actor(value: str) -> str:
+	"""Validate an `<event type>:<actor type>` pair."""
+	event_type, sep, actor_type = str(value).rpartition(":")
+	if not sep or event_type not in (a.value for a in AuditLogEventType if a != AuditLogEventType.UNKNOWN):
+		raise ArgumentTypeError(f"Invalid audit log event type in {value!r}, expected <event type>:<actor type>")
+	if actor_type not in AUDIT_LOG_ACTOR_TYPES:
+		raise ArgumentTypeError(f"Invalid audit log actor type in {value!r} (possible options are: {', '.join(AUDIT_LOG_ACTOR_TYPES)})")
+	return value
+
+
 def str2version(value: str) -> Version:
 	return Version(value)
 
@@ -1761,6 +1774,20 @@ class Config:
 				f"A list of audit log events to capture (possible options are: {', '.join(audit_log_events)}).",
 			),
 			choices=audit_log_events,
+		)
+		self._parser.add_argument(
+			"--audit-log-exclude-actors",
+			nargs="*",
+			env_var="OPSICONFD_AUDIT_LOG_EXCLUDE_ACTORS",
+			type=audit_log_event_actor,
+			default=[],
+			help=self._help(
+				"opsiconfd",
+				"A list of <event type>:<actor type> pairs. "
+				"Audit log events of the given type are not captured if they are caused by the given actor type "
+				f"(possible actor types are: {', '.join(AUDIT_LOG_ACTOR_TYPES)}). "
+				"Example: authentication.login.succeeded:client authentication.logout:client",
+			),
 		)
 		self._parser.add_argument(
 			"--audit-log-retention-days",

@@ -49,10 +49,10 @@ class RPCConfigMixin(Protocol):
 		return config_objects, [config for config, supplied in zip(config_objects, default_values_supplied) if supplied]
 
 	def _config_audit_default_server_value_set(self: BackendProtocol, configs: list[Config]) -> None:
-		if not configs or not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_SET):
+		session = contextvar_client_session.get()
+		if not configs or not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_SET, session.user_type if session else None):
 			return
 
-		session = contextvar_client_session.get()
 		audit_logs = [
 			config_audit_log(
 				event_type=AuditLogEventType.CONFIG_VALUE_SET,
@@ -69,10 +69,10 @@ class RPCConfigMixin(Protocol):
 			logger.error("Failed to write Config default audit log: %s", err, exc_info=True)
 
 	def _config_audit_default_server_value_deleted(self: BackendProtocol, configs: list[Config]) -> None:
-		if not configs or not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_DELETED):
+		session = contextvar_client_session.get()
+		if not configs or not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_DELETED, session.user_type if session else None):
 			return
 
-		session = contextvar_client_session.get()
 		audit_logs = [
 			config_audit_log(
 				event_type=AuditLogEventType.CONFIG_VALUE_DELETED,

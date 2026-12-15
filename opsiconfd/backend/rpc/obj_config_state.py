@@ -77,14 +77,14 @@ class RPCConfigStateMixin(Protocol):
 		if not config_states:
 			return
 
-		if not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_SET):
+		session = contextvar_client_session.get()
+		if not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_SET, session.user_type if session else None):
 			return
 
 		object_ids = sorted({config_state.objectId for config_state in config_states})
 		client_ids = set(self.host_getIdents(returnType="str", type="OpsiClient", id=object_ids))
 		depot_ids = set(self.host_getIdents(returnType="str", type="OpsiDepotserver", id=object_ids))
 
-		session = contextvar_client_session.get()
 		audit_logs = []
 		for config_state in config_states:
 			host_id = config_state.objectId
@@ -120,14 +120,14 @@ class RPCConfigStateMixin(Protocol):
 		if not config_states:
 			return
 
-		if not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_DELETED):
+		session = contextvar_client_session.get()
+		if not audit_log_event_enabled(AuditLogEventType.CONFIG_VALUE_DELETED, session.user_type if session else None):
 			return
 
 		object_ids = sorted({config_state.objectId for config_state in config_states})
 		client_ids = set(self.host_getIdents(returnType="str", type="OpsiClient", id=object_ids))
 		depot_ids = set(self.host_getIdents(returnType="str", type="OpsiDepotserver", id=object_ids))
 
-		session = contextvar_client_session.get()
 		audit_logs = []
 		for config_state in config_states:
 			host_id = config_state.objectId

@@ -1793,7 +1793,7 @@ class Config:
 			"--audit-log-retention-days",
 			env_var="OPSICONFD_AUDIT_LOG_RETENTION_DAYS",
 			type=int,
-			default=180,
+			default=90,
 			help=self._help("opsiconfd", "The number of days audit log entries are kept."),
 		)
 		self._parser.add_argument(

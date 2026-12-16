@@ -18,6 +18,8 @@ from opsiconfd import contextvar_client_session
 from opsiconfd.backend.rpc.depot import (
 	TRANSFER_SLOT_CONFIGS,
 	TRANSFER_SLOT_RETENTION_TIME,
+	TRANSFER_SLOT_RETRY_AFTER_MAX,
+	TRANSFER_SLOT_RETRY_AFTER_MIN,
 	TransferSlot,
 	TransferSlotType,
 	clear_max_transfer_slots_cache,
@@ -159,7 +161,7 @@ def test_acquire_transfer_slot_max(
 				assert response["result"].get("slot_id") is None
 				assert response["result"].get("depot_id") is None
 				assert response["result"].get("host_id") is None
-				assert TRANSFER_SLOT_RETENTION_TIME <= response["result"].get("retry_after") <= TRANSFER_SLOT_RETENTION_TIME * 2
+				assert TRANSFER_SLOT_RETRY_AFTER_MIN <= response["result"].get("retry_after") <= TRANSFER_SLOT_RETRY_AFTER_MAX
 				assert response["result"].get("retention") == TRANSFER_SLOT_RETENTION_TIME
 
 			assert len(keys) == len(slots)
@@ -427,7 +429,7 @@ def test_acquire_transfer_slot_concurrent(
 	# The limit is never exceeded and the depot is filled completely
 	assert len(acquired) == max_slots
 	assert len(rejected) == len(slots) - max_slots
-	assert all(TRANSFER_SLOT_RETENTION_TIME <= slot.retry_after <= TRANSFER_SLOT_RETENTION_TIME * 2 for slot in rejected)  # ty: ignore[unsupported-operator]
+	assert all(TRANSFER_SLOT_RETRY_AFTER_MIN <= slot.retry_after <= TRANSFER_SLOT_RETRY_AFTER_MAX for slot in rejected)  # ty: ignore[unsupported-operator]
 	assert len(get_slot_members(depot_id)) == max_slots
 
 	# Renewing acquired slots and acquiring new ones at the same time

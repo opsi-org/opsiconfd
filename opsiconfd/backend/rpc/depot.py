@@ -88,7 +88,9 @@ TRANSFER_SLOT_CONFIGS = {
 	TransferSlotType.OPSICLIENTD_PRODUCT_SYNC: "opsiconfd.transfer.slots_opsiclientd_product_sync",
 }
 TRANSFER_SLOT_MAX = 1000
-TRANSFER_SLOT_RETENTION_TIME = 60
+TRANSFER_SLOT_RETENTION_TIME = 300
+TRANSFER_SLOT_RETRY_AFTER_MIN = 120
+TRANSFER_SLOT_RETRY_AFTER_MAX = 180
 TRANSFER_SLOT_MAX_CACHE_TTL = 10.0
 
 # Transfer slots are kept in one sorted set per depot and slot type.
@@ -622,7 +624,7 @@ class RPCDepotserverMixin(Protocol):
 		logger.info("No transfer slot available for depot '%s' (maximum: %d)", depot, max_slots)
 
 		# No slot available, returning a retry_after value
-		retry_after = random.randint(TRANSFER_SLOT_RETENTION_TIME, TRANSFER_SLOT_RETENTION_TIME * 2)
+		retry_after = random.randint(TRANSFER_SLOT_RETRY_AFTER_MIN, TRANSFER_SLOT_RETRY_AFTER_MAX)
 		return TransferSlot(retry_after=retry_after)
 
 	@rpc_method(check_acl=False)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from opsi.opsi.service.model.object import BoolConfig, UnicodeConfig
+from opsi.opsi.service.model.object import BoolConfig, Config, UnicodeConfig
 from opsi.opsi.service.model.type import to_bool
 
 from opsiconfd.logging import get_logger
@@ -60,6 +60,7 @@ class Rights:
 	connect_terminal_forbidden: list[Terminals] | None = None
 	message_of_the_day_forbidden: list[MessageTypes] | None = None
 	configs: dict[str, UnicodeConfig | BoolConfig] = {}  # noqa: RUF012
+	existing_configs: dict[str, Config] = {}  # noqa: RUF012
 	config_prefix: str = "user"
 
 	# @property
@@ -228,9 +229,9 @@ class Rights:
 
 	def read_configs(self) -> None:
 		logger.debug("Rights: Reading configs for '%s'", self.name)
-		current_configs = [
-			config for config in self.backend.config_getObjects(configId=f"{self.config_prefix}.*") if config.defaultValues != []
-		]
+		stored_configs = self.backend.config_getObjects(configId=f"{self.config_prefix}.*")
+		self.existing_configs = {config.id: config for config in stored_configs}
+		current_configs = [config for config in stored_configs if config.defaultValues != []]
 		logger.trace("Configs before reading: %s", self.configs.items())
 		logger.trace("Current configs: %s", current_configs)
 		if not current_configs:
@@ -253,16 +254,42 @@ class Rights:
 
 	def create_configs(self) -> None:
 		logger.debug("Rights: Create configs for '%s'", self.name)
+		configs_to_update: list[Config] = []
 		for config_name, config in self.configs.items():
 			logger.trace("Creating config: %s", config)
 			if config_name == "role":
 				config.possibleValues = self.get_roles()
-			if isinstance(getattr(self, config_name), list):
-				config.defaultValues = getattr(self, config_name)
+			value = getattr(self, config_name)
+			if value is None:
+				config.defaultValues = []
+			elif isinstance(value, list):
+				config.defaultValues = value
 			else:
-				config.defaultValues = [getattr(self, config_name)]
+				config.defaultValues = [value]
+			if config_name != "modified" and self._config_differs_from_stored(config):
+				configs_to_update.append(config)
 
-		self.backend.config_updateObjects(list(self.configs.values()))
+		# Only write if something has changed, so the modification time and the audit log stay meaningful
+		modified_config = self.configs["modified"]
+		if configs_to_update or modified_config.id not in self.existing_configs:
+			configs_to_update.append(modified_config)
+
+		if configs_to_update:
+			self.backend.config_updateObjects(configs_to_update)
+		else:
+			logger.debug("Rights: Configs for '%s' are up to date", self.name)
+
+	def _config_differs_from_stored(self, config: Config) -> bool:
+		stored = self.existing_configs.get(config.id)
+		if stored is None or type(stored) is not type(config):
+			return True
+		return (
+			(stored.description or "") != (config.description or "")
+			or bool(stored.editable) != bool(config.editable)
+			or bool(stored.multiValue) != bool(config.multiValue)
+			or set(stored.defaultValues or []) != set(config.defaultValues or [])
+			or set(stored.possibleValues or []) != set(config.possibleValues or [])
+		)
 
 	def get_roles(self) -> list[str]:
 		if self._lookup_cache.roles is None:

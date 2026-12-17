@@ -86,10 +86,7 @@ def test_setup_sudoers(
 		sleep(0.1)
 		setup_sudoers()
 
-		expected_lines = [
-			"# Auto added by opsiconfd setup",
-			"Defaults:opsiconfd !requiretty",
-		]
+		expected_lines = [START_COMMENT]
 		if set_rights_opsiconfd:
 			expected_lines.append("opsiconfd ALL=NOPASSWD: /usr/bin/opsi-set-rights")
 		if set_rights_file_admin_group:
@@ -117,11 +114,7 @@ def test_setup_sudoers(
 		with get_config({"setup_sudo_entries": []}):
 			setup_sudoers()
 
-			expected_lines = [
-				"# Auto added by opsiconfd setup",
-				"Defaults:opsiconfd !requiretty",
-			]
-			expected = "\n".join(expected_lines) + "\n\n"
+			expected = f"{START_COMMENT}\n\n"
 			data = sudoers.read_text(encoding="utf-8")
 			assert data.endswith(expected)
 			if (
@@ -182,18 +175,19 @@ def test_setup_sudoers_filters_opsiconfd_entries_for_root_user(tmp_path: Path) -
 		setup_sudoers()
 
 	assert sudoers.read_text(encoding="utf-8") == (
-		f"Defaults env_reset\n{START_COMMENT}\nDefaults:root !requiretty\n%opsifileadmins ALL=NOPASSWD: /usr/bin/opsi-set-rights\n\n"
+		f"Defaults env_reset\n{START_COMMENT}\n%opsifileadmins ALL=NOPASSWD: /usr/bin/opsi-set-rights\n\n"
 	)
 
 
-def test_setup_sudoers_adds_blank_line_after_existing_block_if_needed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", "#includedir /etc/sudoers.d\n"])
+def test_setup_sudoers_removes_legacy_requiretty(tmp_path: Path, suffix: str) -> None:
 	sudoers = tmp_path / "sudoers"
 	sudoers.write_text(
-		"Defaults env_reset\n"
+		"Defaults:opsiconfd env_reset\n"
 		f"{START_COMMENT}\n"
 		"Defaults:opsiconfd !requiretty\n"
 		"opsiconfd ALL=NOPASSWD: /usr/bin/opsi-set-rights\n"
-		"#includedir /etc/sudoers.d\n",
+		f"{suffix}",
 		encoding="utf-8",
 	)
 
@@ -203,6 +197,4 @@ def test_setup_sudoers_adds_blank_line_after_existing_block_if_needed(tmp_path: 
 	):
 		setup_sudoers()
 
-	assert sudoers.read_text(encoding="utf-8") == (
-		f"Defaults env_reset\n{START_COMMENT}\nDefaults:opsiconfd !requiretty\n\n#includedir /etc/sudoers.d\n"
-	)
+	assert sudoers.read_text(encoding="utf-8") == f"Defaults:opsiconfd env_reset\n{START_COMMENT}\n\n{suffix}"

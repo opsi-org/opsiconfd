@@ -48,10 +48,7 @@ def setup_sudoers() -> None:
 		logger.error("Invalid file admin group '%s'. Skip setup sudoers.", file_admin_group)
 		return
 
-	add_lines = [
-		START_COMMENT,
-		f"Defaults:{user} !requiretty",
-	]
+	add_lines = [START_COMMENT]
 	if "set_rights_opsiconfd" in setup_sudo_entries:
 		add_lines.append(f"{user} ALL=NOPASSWD: /usr/bin/opsi-set-rights")
 	if "set_rights_file_admin_group" in setup_sudo_entries:
@@ -72,14 +69,14 @@ def setup_sudoers() -> None:
 		sline = line.strip().lower()
 		if line == START_COMMENT:
 			insert_pos = idx
-		if line == START_COMMENT or sline.startswith(
-			(f"{user} ", f"{user}\t", f"defaults:{user}", f"%{admin_group} ", f"%{file_admin_group} ")
-		):
+		if line == START_COMMENT or line.strip() == f"Defaults:{user} !requiretty":
+			continue
+		if sline.startswith((f"{user} ", f"{user}\t", f"%{admin_group} ", f"%{file_admin_group} ")):
 			continue
 		new_lines.append(line)
 		idx += 1
 
-	if insert_pos == -1:
+	if insert_pos in (-1, len(new_lines)):
 		insert_pos = len(new_lines)
 		add_lines.append("")
 	elif new_lines[insert_pos] != "":

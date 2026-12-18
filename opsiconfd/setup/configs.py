@@ -1038,6 +1038,22 @@ def setup_configs() -> None:
 			)
 		)
 
+	if "netboot.linux-bootimage.cmdline.ntp" not in config_ids:
+		logger.info("Creating config 'netboot.linux-bootimage.cmdline.ntp'")
+		add_configs.append(
+			UnicodeConfig(
+				id="netboot.linux-bootimage.cmdline.ntp",
+				description=(
+					"Hostname or IP address of an NTP server.\n"
+					"The system time is set from it immediately on startup and `systemd-timesyncd` is configured to keep using it."
+				),
+				possibleValues=[],
+				defaultValues=[],
+				editable=True,
+				multiValue=False,
+			)
+		)
+
 	if "netboot.linux-bootimage.cmdline.ff" not in config_ids:
 		logger.info("Creating config 'netboot.linux-bootimage.cmdline.ff'")
 		add_configs.append(
@@ -1100,6 +1116,26 @@ def setup_configs() -> None:
 				defaultValues=CHECK_DEFAULT_IGNORE_PRODUCTS,
 				editable=True,
 				multiValue=True,
+			)
+		)
+
+	if "opsi-script.architecture" not in config_ids:
+		logger.info("Creating config 'opsi-script.architecture'")
+		add_configs.append(
+			UnicodeConfig(
+				id="opsi-script.architecture",
+				description=(
+					"Architecture of the opsi-script binary to use.\n"
+					"auto: Select the architecture automatically (default).\n"
+					"sysnative: Use the architecture of the operating system.\n"
+					"x86: Use the x86 architecture.\n"
+					"x64: Use the x64 architecture.\n"
+					"arm64: Use the ARM64 architecture."
+				),
+				possibleValues=["auto", "sysnative", "x86", "x64", "arm64"],
+				defaultValues=["auto"],
+				editable=True,
+				multiValue=False,
 			)
 		)
 

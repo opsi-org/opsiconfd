@@ -258,3 +258,86 @@ def test_import_continues_with_next_list_if_a_list_cannot_be_read(tmp_path: Path
 
 	assert set(created_icons(backend)) == {("prod", "1", "1")}
 	assert result.imported == 1
+
+
+def write_meta_data(depot: Path, product_id: str, icon_file_path: str | None, files: dict[str, bytes] | None = None) -> Path:
+	directory = depot / product_id
+	directory.mkdir(parents=True, exist_ok=True)
+	content = "[[installers]]\npath = ''\n\n[specification]\nversion = '0.1'\n"
+	if icon_file_path is not None:
+		content += f"\n[product]\nproductIconFilePath = '{icon_file_path}'\n"
+	(directory / "opsi-meta-data.toml").write_text(content, encoding="utf-8")
+	for name, data in (files or {}).items():
+		(directory / name).parent.mkdir(parents=True, exist_ok=True)
+		(directory / name).write_bytes(data)
+	return directory
+
+
+def test_import_meta_data_icon_has_priority_over_kiosk_icons(tmp_path: Path) -> None:
+	write_meta_data(tmp_path, "swaudit", "icons/swaudit.png", {"icons/swaudit.png": make_png(256, 1)})
+	write_icons(tmp_path, WINDOWS_DIR, {"swaudit": "k.png", "kiosk-only": "k.png"}, {"k.png": make_png(256, 2)})
+	backend = make_backend([("swaudit", "1", "1"), ("swaudit", "2", "1"), ("kiosk-only", "1", "1")])
+
+	result = import_kiosk_icons(backend, tmp_path)
+
+	icons = created_icons(backend)
+	assert set(icons) == {("swaudit", "1", "1"), ("swaudit", "2", "1"), ("kiosk-only", "1", "1")}
+	assert icons[("swaudit", "1", "1")].hash == get_png_info(make_png(256, 1)).hash
+	assert icons[("kiosk-only", "1", "1")].hash == get_png_info(make_png(256, 2)).hash
+	assert result.imported == 3
+
+
+def test_import_meta_data_icon_does_not_overwrite_existing_icon(tmp_path: Path) -> None:
+	write_meta_data(tmp_path, "swaudit", "swaudit.png", {"swaudit.png": make_png(256)})
+	backend = make_backend([("swaudit", "1", "1")], icons=[("swaudit", "1", "1")])
+
+	result = import_kiosk_icons(backend, tmp_path)
+
+	backend.productIcon_createObjects.assert_not_called()
+	assert result.imported == 0
+
+
+def test_import_ignores_invalid_meta_data_and_continues(tmp_path: Path) -> None:
+	outside = tmp_path / "outside.png"
+	outside.write_bytes(make_png(256))
+	depot = tmp_path / "depot"
+	write_meta_data(depot, "traversal", "../../outside.png")
+	write_meta_data(depot, "absolute", str(outside))
+	write_meta_data(depot, "missing", "missing.png")
+	write_meta_data(depot, "no-icon", None)
+	write_meta_data(depot, "broken-image", "broken.png", {"broken.png": b"no image"})
+	(depot / "broken-toml").mkdir()
+	(depot / "broken-toml" / "opsi-meta-data.toml").write_text("[product\nproductIconFilePath =", encoding="utf-8")
+	(depot / "wrong-type").mkdir()
+	(depot / "wrong-type" / "opsi-meta-data.toml").write_text("[product]\nproductIconFilePath = 1\n", encoding="utf-8")
+	(depot / "symlink").mkdir()
+	(depot / "symlink" / "link.png").symlink_to(outside)
+	write_meta_data(depot, "symlink", "link.png")
+	write_meta_data(depot, "good", "good.png", {"good.png": make_png(256)})
+	backend = make_backend([(pid, "1", "1") for pid in os.listdir(depot)])
+
+	result = import_kiosk_icons(backend, depot)
+
+	assert set(created_icons(backend)) == {("good", "1", "1")}
+	assert result.imported == 1
+	assert len(result.invalid) == 1
+	assert result.invalid[0].endswith("broken.png")
+
+
+def test_import_continues_if_storing_icons_fails(tmp_path: Path) -> None:
+	write_meta_data(tmp_path, "a", "i.png", {"i.png": make_png(256)})
+	write_meta_data(tmp_path, "b", "i.png", {"i.png": make_png(256)})
+	backend = make_backend([("a", "1", "1"), ("b", "1", "1")])
+	stored: list[str] = []
+
+	def create_objects(icons: list[ProductIcon]) -> None:
+		if len(icons) > 1 or icons[0].productId == "a":
+			raise RuntimeError("failed")
+		stored.append(icons[0].productId)
+
+	backend.productIcon_createObjects.side_effect = create_objects
+
+	result = import_kiosk_icons(backend, tmp_path)
+
+	assert stored == ["b"]
+	assert result.imported == 1

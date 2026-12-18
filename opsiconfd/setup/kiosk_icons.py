@@ -6,11 +6,12 @@
 """
 opsiconfd.setup.kiosk_icons
 
-Import of the product icons of the opsi-client-kiosk from the depot share into the database.
+Import of the product icons of the opsi-client-kiosk and of the opsi-meta-data.toml files from the depot share into the database.
 """
 
 from __future__ import annotations
 
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -46,6 +47,8 @@ KIOSK_ICON_DIRS = (
 	"opsi-client-agent/files/opsi/opsiclientkiosk/app/ock_custom/product_icons",
 )
 ICONS_LIST_FILE_NAME = "IconsList.txt"
+META_DATA_FILE_NAME = "opsi-meta-data.toml"
+META_DATA_MAX_FILE_SIZE = 1024 * 1024
 # Formats the kiosk can display and that are converted
 SOURCE_IMAGE_FORMATS = ("PNG", "JPEG", "BMP", "ICO", "GIF", "WEBP", "TIFF")
 SOURCE_MAX_FILE_SIZE = 16 * 1024 * 1024
@@ -114,6 +117,90 @@ def read_icons_list(icons_dir: Path) -> dict[str, Path]:
 			logger.warning("Ignoring kiosk icon %r of product %r in %s: %s", file_name, product_id, icons_list, err)
 			continue
 		result[product_id] = path
+	return result
+
+
+def read_meta_data_icon(product_dir: Path) -> Path | None:
+	"""
+	Read the icon file of a product from the file opsi-meta-data.toml in the depot directory of the product.
+
+	The file name is the relative path `product.productIconFilePath`.
+
+	Parameters
+	----------
+	product_dir : Path
+		The depot directory of the product.
+
+	Returns
+	-------
+	Path | None : Path of the existing icon file.
+		None if there is no meta data file or no usable icon file.
+		The icon file must be located in the directory of the product, also after resolving symbolic links.
+	"""
+	meta_data_file = product_dir / META_DATA_FILE_NAME
+	try:
+		if not meta_data_file.is_file():
+			return None
+		size = meta_data_file.stat().st_size
+		if size > META_DATA_MAX_FILE_SIZE:
+			raise ValueError(f"file is too large ({size} bytes, maximum {META_DATA_MAX_FILE_SIZE} bytes)")
+		meta_data = tomllib.loads(meta_data_file.read_bytes().decode("utf-8-sig"))
+
+		product = meta_data.get("product")
+		icon_file_path = product.get("productIconFilePath") if isinstance(product, dict) else None
+		if icon_file_path is None:
+			return None
+		if not isinstance(icon_file_path, str):
+			raise TypeError(f"productIconFilePath must be a string, not {type(icon_file_path).__name__}")
+		icon_file_path = icon_file_path.strip().replace("\\", "/")
+		if not icon_file_path:
+			return None
+		if PurePosixPath(icon_file_path).is_absolute() or (len(icon_file_path) > 1 and icon_file_path[1] == ":"):
+			raise ValueError(f"productIconFilePath {icon_file_path!r} is not a relative path")
+
+		product_dir = product_dir.resolve()
+		path = (product_dir / icon_file_path).resolve()
+		# Neither ".." nor symlinks must lead out of the product directory
+		if not path.is_relative_to(product_dir):
+			raise ValueError(f"productIconFilePath {icon_file_path!r} is outside of the product directory")
+		if not path.is_file():
+			logger.debug("Icon file %r referenced in %s not found", icon_file_path, meta_data_file)
+			return None
+		return path
+	except Exception as err:
+		logger.warning("Ignoring icon of %s: %s", meta_data_file, err)
+		return None
+
+
+def read_meta_data_icons(depot_dir: Path) -> dict[str, Path]:
+	"""
+	Read the icon files from the opsi-meta-data.toml files of all product directories in the depot.
+
+	Parameters
+	----------
+	depot_dir : Path
+		The depot directory.
+
+	Returns
+	-------
+	dict[str, Path] : Paths of the existing icon files by lower case product id.
+		Products with an unusable meta data file are ignored.
+	"""
+	result: dict[str, Path] = {}
+	try:
+		product_dirs = sorted(path for path in depot_dir.iterdir() if path.is_dir())
+	except OSError as err:
+		logger.warning("Cannot read depot directory %s: %s", depot_dir, err)
+		return result
+
+	for product_dir in product_dirs:
+		try:
+			path = read_meta_data_icon(product_dir)
+		except Exception as err:
+			logger.warning("Ignoring icon of product directory %s: %s", product_dir, err)
+			continue
+		if path:
+			result.setdefault(product_dir.name.lower(), path)
 	return result
 
 
@@ -206,12 +293,15 @@ def _get_missing_icons(backend: Backend) -> dict[str, list[tuple[str, str]]]:
 
 def import_kiosk_icons(backend: Backend, depot_dir: Path | str = DEPOT_DIR) -> KioskIconImportResult:
 	"""
-	Import the product icons of the opsi-client-kiosk from the depot into the database.
+	Import the product icons from the depot into the database.
 
-	The icons of the kiosk apply to a product regardless of its version.
+	Sources are the opsi-meta-data.toml of the product directories and the IconsList.txt of the opsi-client-kiosk.
+	These icons apply to a product regardless of its version.
 	They are stored as icon of the default variant for each version of the product that has none.
 	Icons from packages therefore have priority and existing icons are never overwritten.
-	If several kiosk packages provide an icon for a product, the order of KIOSK_ICON_DIRS decides.
+	If several sources provide an icon for a product, the opsi-meta-data.toml has priority.
+	Then the order of KIOSK_ICON_DIRS decides.
+	A source or product that causes an error is logged and skipped.
 
 	Parameters
 	----------
@@ -226,7 +316,8 @@ def import_kiosk_icons(backend: Backend, depot_dir: Path | str = DEPOT_DIR) -> K
 	KioskIconImportResult : Number of imported icons and the files that could not be used.
 	"""
 	result = KioskIconImportResult()
-	sources = [read_icons_list(Path(depot_dir) / icons_dir) for icons_dir in KIOSK_ICON_DIRS]
+	depot_dir = Path(depot_dir)
+	sources = [read_meta_data_icons(depot_dir), *(read_icons_list(depot_dir / icons_dir) for icons_dir in KIOSK_ICON_DIRS)]
 	if not any(sources):
 		return result
 
@@ -243,8 +334,8 @@ def import_kiosk_icons(backend: Backend, depot_dir: Path | str = DEPOT_DIR) -> K
 			if path not in converted:
 				try:
 					converted[path] = convert_image_to_product_icon_png(path)
-				except (ProductIconError, OSError) as err:
-					logger.warning("Cannot use kiosk icon %s of product %r: %s", path, product_id, err)
+				except Exception as err:
+					logger.warning("Cannot use icon %s of product %r: %s", path, product_id, err)
 					result.invalid.append(str(path))
 					converted[path] = None
 			png = converted[path]
@@ -255,18 +346,29 @@ def import_kiosk_icons(backend: Backend, depot_dir: Path | str = DEPOT_DIR) -> K
 		for product_version, package_version in versions:
 			try:
 				icons.append(create_product_icon(product_id, product_version, package_version, png))
-			except ValueError as err:
-				logger.warning("Cannot create kiosk icon of product %s %s-%s: %s", product_id, product_version, package_version, err)
+			except Exception as err:
+				logger.warning("Cannot create icon of product %s %s-%s: %s", product_id, product_version, package_version, err)
 
 	if icons:
-		backend.productIcon_createObjects(icons)
-		result.imported = len(icons)
+		try:
+			backend.productIcon_createObjects(icons)
+			result.imported = len(icons)
+		except Exception as err:
+			logger.warning("Failed to store %d icons at once, storing them one by one: %s", len(icons), err)
+			for icon in icons:
+				try:
+					backend.productIcon_createObjects([icon])
+					result.imported += 1
+				except Exception as icon_err:
+					logger.warning(
+						"Failed to store icon of product %s %s-%s: %s", icon.productId, icon.productVersion, icon.packageVersion, icon_err
+					)
 	return result
 
 
 def setup_kiosk_icons() -> None:
 	"""
-	Import the product icons of the opsi-client-kiosk from the depot into the database.
+	Import the product icons from the depot (opsi-meta-data.toml and opsi-client-kiosk) into the database.
 
 	A failure is logged and does not abort the setup.
 	"""
@@ -280,7 +382,7 @@ def setup_kiosk_icons() -> None:
 
 	if result.imported or result.invalid:
 		logger.notice(
-			"Imported %d kiosk product icons, %d files could not be used%s",
+			"Imported %d product icons from the depot, %d files could not be used%s",
 			result.imported,
 			len(result.invalid),
 			f": {', '.join(result.invalid)}" if result.invalid else "",
